@@ -1,0 +1,788 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  Check,
+  Download,
+  ExternalLink,
+  Music2,
+  Pencil,
+  Play,
+  RotateCcw,
+  Sparkles,
+  Upload,
+  Wand2,
+  X,
+} from 'lucide-react';
+import KaraokeLine from './KaraokeLine.jsx';
+import VisualizerCanvas from './VisualizerCanvas.jsx';
+import { formatTime, resolveTrackText } from '../lib/karaoke.js';
+
+function TimingBadge({ timingSource, syncConfidence }) {
+  if (timingSource === 'ai-word') {
+    const pct = typeof syncConfidence === 'number' ? ` · ${Math.round(syncConfidence * 100)}%` : '';
+    return <span className="meta-pill meta-pill-good">AI Word Sync{pct}</span>;
+  }
+  if (timingSource === 'ai-line' || timingSource === 'ai-youtube') {
+    return <span className="meta-pill meta-pill-good">AI Audio Sync</span>;
+  }
+  if (timingSource === 'yt-karaoke') {
+    return <span className="meta-pill meta-pill-good">YT Karaoke Beats</span>;
+  }
+  if (timingSource === 'yt-cc') {
+    return <span className="meta-pill meta-pill-neutral">YT Captions</span>;
+  }
+  if (timingSource === 'yt-asr') {
+    return <span className="meta-pill meta-pill-warn">YT Auto CC</span>;
+  }
+  if (timingSource === 'lrclib') {
+    return <span className="meta-pill meta-pill-good">LRCLIB Synced</span>;
+  }
+  if (timingSource === 'id3-synced') {
+    return <span className="meta-pill meta-pill-good">ID3 Synced</span>;
+  }
+  if (timingSource === 'manual') {
+    return <span className="meta-pill meta-pill-good">Tap Synced</span>;
+  }
+  if (timingSource === 'bpm') {
+    return <span className="meta-pill meta-pill-warn">BPM Timing</span>;
+  }
+  return <span className="meta-pill meta-pill-muted">No Timing</span>;
+}
+
+function GenerativeCover({ title, artist, mood }) {
+  const letters = (title || 'LS')
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((w) => w[0]?.toUpperCase() || '')
+    .join('');
+
+  return (
+    <div
+      className="gen-cover"
+      style={{
+        background: `radial-gradient(circle at 25% 20%, ${mood?.palette?.bgOrb1 || '#ff6eb4'}, transparent 58%), radial-gradient(circle at 80% 78%, ${mood?.palette?.bgOrb2 || '#8b5cf6'}, transparent 60%), linear-gradient(145deg, ${mood?.palette?.bgMid || '#241029'}, ${mood?.palette?.bgDeep || '#120814'})`,
+      }}
+    >
+      <div className="gen-cover-rings" />
+      <span className="gen-cover-mono">{letters || '♪'}</span>
+      <span className="gen-cover-sub">{artist || mood?.label || 'LyricStage'}</span>
+    </div>
+  );
+}
+
+function CountdownDots({ waitMs, totalGapMs }) {
+  const frac = Math.min(1, Math.max(0, 1 - waitMs / Math.max(1, totalGapMs)));
+  const activeCount = frac < 0.33 ? 1 : frac < 0.66 ? 2 : 3;
+  return (
+    <div className="vocal-countdown" aria-label={`Vocals in ${Math.ceil(waitMs / 1000)} seconds`}>
+      <span className={`vc-dot ${activeCount >= 1 ? 'vc-lit' : ''}`} />
+      <span className={`vc-dot ${activeCount >= 2 ? 'vc-lit' : ''}`} />
+      <span className={`vc-dot ${activeCount >= 3 ? 'vc-lit' : ''}`} />
+      <span className="vc-label">{Math.max(1, Math.ceil(waitMs / 1000))}s</span>
+    </div>
+  );
+}
+
+export default function KaraokeStage({
+  song,
+  mood,
+  viewMode, // 'stage' | 'subtitle'
+  focusMode,
+  primaryTrack,
+  secondaryTrack,
+  subtitleBackdrop,
+  fontScale,
+  nowMs,
+  activeIdx,
+  nextIdx,
+  isPlaying,
+  isViewingPlaying = true,
+  hasAudio,
+  metricsRef,
+  videoSlotRef = null,
+  ytOverlayHost = null,
+  busyAction,
+  tapSync,
+  onPlayThisSong = null,
+  onSeekMs,
+  onRunAiSync,
+  onFetchLyrics = null,
+  onDownloadYtAudio = null,
+  onSaveMp3 = null,
+  onAttachAudio,
+  onOpenEdit,
+  onOpenMood,
+  onTapStamp,
+  onTapUndo,
+  onTapSave,
+  onTapCancel,
+  onBackdropChange,
+  onFontScaleChange,
+}) {
+  const listRef = useRef(null);
+  const lineRefs = useRef(new Map());
+  const userScrollLockUntil = useRef(0);
+  const lastScrolledIdx = useRef(-99);
+  const [hoverScroll, setHoverScroll] = useState(false);
+
+  const cues = song?.cues || [];
+  const activeCue = activeIdx >= 0 ? cues[activeIdx] : null;
+  const nextCue = nextIdx >= 0 ? cues[nextIdx] : null;
+  const lyricMotion = mood?.stage?.lyricMotion || 'silk';
+
+  const currentSectionLabel = useMemo(() => {
+    if (activeCue?.section) return activeCue.section;
+    if (nextCue?.section && nowMs < nextCue.startMs) return `Up next · ${nextCue.section}`;
+    return '';
+  }, [activeCue, nextCue, nowMs]);
+
+  // Countdown indicator during intro or long instrumental break (> 1.4s before next line)
+  const countdown = useMemo(() => {
+    if (activeIdx >= 0 || !nextCue || !isPlaying) return null;
+    const waitMs = nextCue.startMs - nowMs;
+    if (waitMs < 500 || waitMs > 28000) return null;
+    const prevEnd = nextIdx > 0 ? cues[nextIdx - 1].endMs : 0;
+    const gap = Math.max(2500, nextCue.startMs - prevEnd);
+    if (gap < 2200) return null;
+    return { waitMs, totalGapMs: gap };
+  }, [activeIdx, nextCue, nextIdx, cues, nowMs, isPlaying]);
+
+  // Smooth auto-scroll keeping the active (or tap-sync target) line optically balanced at ~38% height
+  const targetScrollIdx = tapSync.active
+    ? Math.min(cues.length - 1, Math.max(0, tapSync.nextIndex))
+    : activeIdx >= 0
+      ? activeIdx
+      : nextIdx >= 0 && nextIdx === 0 && nowMs < 3000
+        ? 0
+        : nextIdx > 0
+          ? nextIdx - 1
+          : -1;
+
+  useEffect(() => {
+    if (viewMode !== 'stage') return;
+    if (targetScrollIdx < 0) return;
+    if (targetScrollIdx === lastScrolledIdx.current) return;
+    if (performance.now() < userScrollLockUntil.current && !tapSync.active) return;
+
+    const container = listRef.current;
+    const el = lineRefs.current.get(targetScrollIdx);
+    if (!container || !el) return;
+
+    lastScrolledIdx.current = targetScrollIdx;
+    const containerRect = container.getBoundingClientRect();
+    const elRect = el.getBoundingClientRect();
+    const currentScrollTop = container.scrollTop;
+    const elOffsetInContainer = elRect.top - containerRect.top + currentScrollTop;
+    const desiredTop = elOffsetInContainer - container.clientHeight * 0.36 + el.clientHeight * 0.5;
+
+    container.scrollTo({
+      top: Math.max(0, desiredTop),
+      behavior: 'smooth',
+    });
+  }, [targetScrollIdx, viewMode, tapSync.active]);
+
+  // Reset scroll index on song change
+  useEffect(() => {
+    lastScrolledIdx.current = -99;
+    userScrollLockUntil.current = 0;
+    if (listRef.current) {
+      listRef.current.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  }, [song?.id, viewMode]);
+
+  const handleManualWheel = () => {
+    userScrollLockUntil.current = performance.now() + 4200;
+  };
+
+  const isYouTubeSource = song?.source === 'youtube' && Boolean(song?.youtubeId);
+  // YouTube tracks now run in pure audio-only + cover-photo mode (no embedded video iframe)
+  const isYouTube = false;
+  const isVinyl = Boolean(mood?.stage?.vinylSheen);
+  const artShape = mood?.stage?.artShape || 'rounded';
+  const coverSrc =
+    song?.coverUrl || (song?.youtubeId ? `https://i.ytimg.com/vi/${song.youtubeId}/hqdefault.jpg` : '');
+  const ytPosterSrc = coverSrc;
+
+  const sourceLabel =
+    song?.source === 'suno'
+      ? `Suno AI${song.modelVersion ? ` · ${song.modelVersion.toUpperCase()}` : ''}`
+      : song?.source === 'youtube'
+        ? hasAudio
+          ? 'YouTube · Audio'
+          : 'YouTube'
+        : song?.source === 'local'
+          ? 'Local Audio'
+          : 'Lyric Sheet (BPM)';
+
+  const primaryTextFor = (cue) => resolveTrackText(song, cue, primaryTrack);
+  const secondaryTextFor = (cue) => {
+    if (!secondaryTrack || secondaryTrack === 'none' || secondaryTrack === primaryTrack) return '';
+    const txt = resolveTrackText(song, cue, secondaryTrack);
+    return txt && txt !== primaryTextFor(cue) ? txt : '';
+  };
+
+  const showSyncPrompt =
+    song &&
+    ((song.timingSource === 'bpm' && hasAudio) ||
+      (cues.length === 0 && (hasAudio || isYouTubeSource)));
+
+  const isSubtitleMode = viewMode === 'subtitle';
+  const ytSubtitleOverlay =
+    isSubtitleMode && isYouTube ? (
+      <div className="subtitle-overlay-anchor" data-backdrop={subtitleBackdrop}>
+        {activeCue ? (
+          <div className="sub-cue-box">
+            <KaraokeLine
+              cue={activeCue}
+              text={primaryTextFor(activeCue)}
+              isOriginal={primaryTrack === 'original'}
+              langCode={primaryTrack.startsWith('lang:') ? primaryTrack.slice(5) : song.sourceLanguage}
+              status="active"
+              nowMs={nowMs}
+              lyricMotion={lyricMotion}
+              variant="subtitle"
+            />
+            {secondaryTextFor(activeCue) && (
+              <div className="sub-secondary-line">{secondaryTextFor(activeCue)}</div>
+            )}
+          </div>
+        ) : countdown ? (
+          <div className="sub-countdown-wrap">
+            <CountdownDots waitMs={countdown.waitMs} totalGapMs={countdown.totalGapMs} />
+          </div>
+        ) : null}
+      </div>
+    ) : null;
+
+  return (
+    <div
+      className={`stage-shell ${isSubtitleMode ? 'mode-subtitle' : 'mode-stage'} ${focusMode && !isSubtitleMode ? 'mode-focus' : ''}`}
+      style={{ '--lyric-scale': fontScale }}
+    >
+      {/* LEFT / CINEMA MEDIA COLUMN */}
+      <section className={`stage-media-col ${isYouTube ? 'is-youtube' : 'is-audio'}`}>
+        <div className="media-stage-card">
+          {isYouTube ? (
+            <div ref={videoSlotRef} className="cinema-video-box">
+              {/* When viewing a different YouTube track while another song is playing, show its clean borderless poster */}
+              {!isViewingPlaying && ytPosterSrc && (
+                <img src={ytPosterSrc} alt="" className="yt-preview-poster" draggable={false} />
+              )}
+              {ytSubtitleOverlay &&
+                (isViewingPlaying && ytOverlayHost
+                  ? createPortal(ytSubtitleOverlay, ytOverlayHost)
+                  : ytSubtitleOverlay)}
+            </div>
+          ) : (
+            <div className={`artwork-stage ${isVinyl ? 'has-vinyl' : ''} ${isPlaying ? 'is-playing' : ''}`}>
+              {isVinyl && <div className="vinyl-disc" aria-hidden="true"><div className="vinyl-label" /></div>}
+              <div className={`artwork-frame art-${artShape}`}>
+                {coverSrc ? (
+                  <img src={coverSrc} alt={song.title} className="artwork-img" draggable={false} />
+                ) : (
+                  <GenerativeCover title={song?.title} artist={song?.artist} mood={mood} />
+                )}
+                <div className="artwork-sheen" aria-hidden="true" />
+              </div>
+            </div>
+          )}
+
+          {/* Track Identity & Live Metadata */}
+          <div className="track-identity">
+            <div className="track-source-row">
+              <span className="source-chip">
+                <Music2 size={12} />
+                {sourceLabel}
+              </span>
+              {song?.source === 'suno' && song.isPublic === false && (
+                <span className="meta-pill meta-pill-muted">Unlisted</span>
+              )}
+              <TimingBadge timingSource={song?.timingSource} syncConfidence={song?.syncConfidence} />
+              {song?.sourceUrl && (
+                <a
+                  href={song.sourceUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="icon-link-subtle"
+                  title="Open original link"
+                >
+                  <ExternalLink size={13} />
+                </a>
+              )}
+            </div>
+
+            <h1 className="track-title" title={song?.title}>
+              {song?.title}
+            </h1>
+
+            <div className="track-artist-row">
+              {song?.avatarUrl && (
+                <img src={song.avatarUrl} alt="" className="creator-avatar" />
+              )}
+              <span className="track-artist">{song?.artist || 'Unknown Artist'}</span>
+              {song?.artistHandle && (
+                <span className="track-handle">@{song.artistHandle}</span>
+              )}
+              {song?.bpm && <span className="track-bpm-chip">{song.bpm} BPM</span>}
+            </div>
+
+            {!isSubtitleMode && (
+              <>
+                <button
+                  type="button"
+                  className="mood-tagline-btn"
+                  onClick={onOpenMood}
+                  title="Click to switch mood preset or design AI theme"
+                >
+                  <Sparkles size={13} />
+                  <span>{mood?.label}</span>
+                  <span className="mood-sep">—</span>
+                  <span className="mood-tagline-text">{mood?.tagline}</span>
+                </button>
+
+                {song?.displayTags?.length > 0 && (
+                  <div className="tag-chips-row">
+                    {song.displayTags.slice(0, 6).map((tag) => (
+                      <span key={tag} className="style-chip">
+                        {tag}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+
+            <VisualizerCanvas
+              mood={mood}
+              metricsRef={metricsRef}
+              height={isSubtitleMode ? 44 : 40}
+              className="track-visualizer"
+            />
+
+            {!isSubtitleMode && (
+              <div className="media-action-row">
+                {!isViewingPlaying && onPlayThisSong && (
+                  <button
+                    type="button"
+                    className="btn-accent btn-sm"
+                    onClick={onPlayThisSong}
+                  >
+                    <Play size={13} fill="currentColor" />
+                    Play This Track
+                  </button>
+                )}
+                {showSyncPrompt && (
+                  <button
+                    type="button"
+                    className={!isViewingPlaying && onPlayThisSong ? 'btn-ghost btn-sm' : 'btn-accent btn-sm'}
+                    onClick={onRunAiSync}
+                    disabled={Boolean(busyAction)}
+                  >
+                    <Wand2 size={14} />
+                    {busyAction === 'sync'
+                      ? isYouTubeSource
+                        ? 'Fetching captions…'
+                        : 'Listening & syncing…'
+                      : isYouTubeSource
+                        ? 'Fetch Subtitles / AI'
+                        : cues.length === 0
+                          ? 'Transcribe Vocals (AI)'
+                          : 'Sync Lyrics to Audio (AI)'}
+                  </button>
+                )}
+                {!hasAudio && isYouTubeSource && onDownloadYtAudio && (
+                  <button
+                    type="button"
+                    className="btn-accent btn-sm"
+                    onClick={onDownloadYtAudio}
+                    disabled={busyAction === 'yt-download'}
+                  >
+                    <Download size={13} />
+                    {busyAction === 'yt-download'
+                      ? 'Downloading MP3…'
+                      : 'Download MP3 & Cover'}
+                  </button>
+                )}
+                {!hasAudio && !isYouTubeSource && (
+                  <>
+                    {song?.source === 'suno' && onDownloadYtAudio && (
+                      <button
+                        type="button"
+                        className="btn-ghost btn-sm"
+                        onClick={onDownloadYtAudio}
+                        disabled={busyAction === 'yt-download'}
+                        title="Check Music folder, Cloud DB, Drive backup & Suno CDN for MP3"
+                      >
+                        <Download size={13} />
+                        {busyAction === 'yt-download' ? 'Checking…' : 'Fetch MP3'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={song?.source === 'suno' ? 'btn-accent btn-sm' : 'btn-ghost btn-sm'}
+                      onClick={onAttachAudio || onOpenEdit}
+                      disabled={busyAction === 'upload'}
+                    >
+                      <Upload size={13} />
+                      {busyAction === 'upload'
+                        ? 'Uploading…'
+                        : song?.source === 'suno'
+                          ? 'Attach MP3 (Syncs Everywhere)'
+                          : 'Attach Audio (MP3/WAV)'}
+                    </button>
+                  </>
+                )}
+                {hasAudio && onSaveMp3 && (
+                  <button
+                    type="button"
+                    className="btn-ghost btn-sm"
+                    onClick={onSaveMp3}
+                    disabled={busyAction === 'save-mp3'}
+                    title="Convert & save MP3 into Music/LyricStage and download file"
+                  >
+                    <Download size={13} />
+                    {busyAction === 'save-mp3' ? 'Saving MP3…' : 'Download MP3'}
+                  </button>
+                )}
+                <button type="button" className="btn-ghost btn-sm" onClick={onOpenEdit}>
+                  <Pencil size={13} />
+                  Edit Track
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Subtitle Overlay Mode bar for non-YouTube audio cinema */}
+        {isSubtitleMode && !isYouTube && (
+          <div className="subtitle-cinema-stage" data-backdrop={subtitleBackdrop}>
+            {currentSectionLabel && (
+              <div className="sub-section-pill">{currentSectionLabel}</div>
+            )}
+            {activeCue ? (
+              <div className="sub-cue-box sub-cue-cinema">
+                <KaraokeLine
+                  cue={activeCue}
+                  text={primaryTextFor(activeCue)}
+                  isOriginal={primaryTrack === 'original'}
+                  langCode={primaryTrack.startsWith('lang:') ? primaryTrack.slice(5) : song.sourceLanguage}
+                  status="active"
+                  nowMs={nowMs}
+                  lyricMotion={lyricMotion}
+                  variant="subtitle"
+                />
+                {secondaryTextFor(activeCue) && (
+                  <div className="sub-secondary-line">
+                    {secondaryTextFor(activeCue)}
+                  </div>
+                )}
+              </div>
+            ) : countdown ? (
+              <CountdownDots waitMs={countdown.waitMs} totalGapMs={countdown.totalGapMs} />
+            ) : nextCue ? (
+              <div className="sub-cue-preview">{primaryTextFor(nextCue)}</div>
+            ) : (
+              <div className="sub-cue-preview sub-cue-muted">
+                {cues.length === 0 ? 'No lyrics loaded yet — run AI Sync or click Edit Track.' : '♪'}
+              </div>
+            )}
+            {activeCue && nextCue && (
+              <div className="sub-upnext">{primaryTextFor(nextCue)}</div>
+            )}
+          </div>
+        )}
+
+        {/* Quick Subtitle Style Toolbar in Subtitle Mode */}
+        {isSubtitleMode && (
+          <div className="subtitle-quickbar">
+            <div className="sq-group">
+              <span className="sq-label">Backdrop</span>
+              {['none', 'subtle', 'solid'].map((b) => (
+                <button
+                  key={b}
+                  type="button"
+                  className={`sq-pill ${subtitleBackdrop === b ? 'active' : ''}`}
+                  onClick={() => onBackdropChange(b)}
+                >
+                  {b === 'none' ? 'Clean' : b === 'subtle' ? 'Glass' : 'Solid'}
+                </button>
+              ))}
+            </div>
+            <div className="sq-group">
+              <span className="sq-label">Size</span>
+              <input
+                type="range"
+                min="0.75"
+                max="1.5"
+                step="0.05"
+                value={fontScale}
+                onChange={(e) => onFontScaleChange(parseFloat(e.target.value))}
+                className="sq-slider"
+                aria-label="Subtitle font size"
+              />
+            </div>
+                {!isViewingPlaying && onPlayThisSong && (
+                  <button
+                    type="button"
+                    className="btn-accent btn-xs"
+                    onClick={onPlayThisSong}
+                  >
+                    <Play size={12} fill="currentColor" />
+                    Play This Track
+                  </button>
+                )}
+                {showSyncPrompt && (
+                  <button
+                    type="button"
+                    className="btn-accent btn-xs"
+                    onClick={onRunAiSync}
+                    disabled={Boolean(busyAction)}
+                  >
+                    <Wand2 size={12} />
+                    {busyAction === 'sync' ? 'Syncing…' : isYouTube ? 'Subtitles / AI' : 'AI Sync'}
+                  </button>
+                )}
+          </div>
+        )}
+      </section>
+
+      {/* RIGHT LYRICS COLUMN (visible in Karaoke Stage Mode) */}
+      {!isSubtitleMode && (
+        <section
+          className={`stage-lyrics-col ${hoverScroll ? 'lyrics-hovering' : ''}`}
+          onMouseEnter={() => setHoverScroll(true)}
+          onMouseLeave={() => setHoverScroll(false)}
+        >
+          {/* Floating Status / Section Bar */}
+          <div className="lyrics-top-strip">
+            <div className="section-live-badge">
+              {currentSectionLabel ? (
+                <>
+                  <span
+                    className={`live-dot intensity-${activeCue?.intensity || 'normal'} ${isPlaying ? 'pulsing' : ''}`}
+                  />
+                  <span>{currentSectionLabel}</span>
+                </>
+              ) : (
+                <span className="muted-label">
+                  {cues.length > 0 ? `${cues.length} lines` : 'Ready for lyrics'}
+                </span>
+              )}
+            </div>
+
+            {countdown && (
+              <CountdownDots waitMs={countdown.waitMs} totalGapMs={countdown.totalGapMs} />
+            )}
+
+            {primaryTrack === 'phonetic' && (
+              <span className="track-mode-hint">Read in English to sound like the vocals</span>
+            )}
+          </div>
+
+          {/* Tap-to-Sync Interactive Strip */}
+          {tapSync.active && (
+            <div className="tapsync-banner">
+              <div className="tapsync-info">
+                <strong>Tap-to-Sync</strong>
+                <span>
+                  Line {Math.min(tapSync.nextIndex + 1, cues.length)} / {cues.length} — Press{' '}
+                  <kbd>↓</kbd> or <kbd>Enter</kbd> right when each line begins
+                </span>
+              </div>
+              <div className="tapsync-actions">
+                <button
+                  type="button"
+                  className="btn-accent btn-xs"
+                  onClick={onTapStamp}
+                  disabled={tapSync.nextIndex >= cues.length}
+                >
+                  Stamp ({formatTime(nowMs / 1000)})
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  onClick={onTapUndo}
+                  disabled={tapSync.nextIndex <= 0}
+                  title="Undo last line"
+                >
+                  <RotateCcw size={13} />
+                </button>
+                <button type="button" className="btn-good btn-xs" onClick={onTapSave}>
+                  <Check size={13} />
+                  Save
+                </button>
+                <button type="button" className="btn-ghost btn-xs" onClick={onTapCancel}>
+                  <X size={13} />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Scrolling Lyric Stream */}
+          <div
+            ref={listRef}
+            className="lyrics-scroll"
+            onWheel={handleManualWheel}
+            onTouchStart={handleManualWheel}
+          >
+            {cues.length === 0 ? (
+              <div className="lyrics-empty-state">
+                <div className="empty-orb">♪</div>
+                <h3>No timed lyrics yet</h3>
+                <p>
+                  {isYouTube
+                    ? 'Fetch this video’s YouTube subtitles first — Gemini audio scan only runs if no subtitles exist.'
+                    : hasAudio
+                      ? 'Let Gemini transcribe this track with word-level timestamps, or paste your own lyric block.'
+                      : 'Paste a lyric block or attach an audio file to start singing.'}
+                </p>
+                <div className="empty-actions">
+                  {onFetchLyrics && (
+                    <button
+                      type="button"
+                      className="btn-accent"
+                      onClick={onFetchLyrics}
+                      disabled={Boolean(busyAction)}
+                    >
+                      <Sparkles size={15} />
+                      {busyAction === 'fetch-lyrics'
+                        ? 'Searching LRCLIB…'
+                        : 'Fetch Synced Lyrics (Free)'}
+                    </button>
+                  )}
+                  {(hasAudio || isYouTube) && (
+                    <button
+                      type="button"
+                      className={onFetchLyrics ? 'btn-ghost' : 'btn-accent'}
+                      onClick={onRunAiSync}
+                      disabled={Boolean(busyAction)}
+                    >
+                      <Wand2 size={16} />
+                      {busyAction === 'sync'
+                        ? isYouTube
+                          ? 'Fetching subtitles…'
+                          : 'Listening to vocals…'
+                        : isYouTube
+                          ? 'Load Subtitles (AI if none)'
+                          : 'Generate Lyrics with AI'}
+                    </button>
+                  )}
+                  <button type="button" className="btn-ghost" onClick={onOpenEdit}>
+                    <Pencil size={15} />
+                    Paste Lyrics
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="lyrics-inner">
+                <div className="lyrics-spacer-top" />
+                {cues.map((cue, idx) => {
+                  const prevSec = idx > 0 ? cues[idx - 1].section : '';
+                  const showSectionHeader = cue.section && cue.section !== prevSec;
+
+                  const isTapTarget = tapSync.active && idx === tapSync.nextIndex;
+                  const isTapDone = tapSync.active && idx < tapSync.nextIndex;
+
+                  const status = tapSync.active
+                    ? isTapTarget
+                      ? 'active'
+                      : isTapDone
+                        ? 'past'
+                        : 'upcoming'
+                    : idx === activeIdx
+                      ? 'active'
+                      : activeIdx >= 0
+                        ? idx < activeIdx
+                          ? 'past'
+                          : 'upcoming'
+                        : nextIdx >= 0 && idx < nextIdx
+                          ? 'past'
+                          : nowMs > cue.endMs
+                            ? 'past'
+                            : 'upcoming';
+
+                  const dist =
+                    activeIdx >= 0
+                      ? Math.abs(idx - activeIdx)
+                      : nextIdx >= 0
+                        ? Math.abs(idx - nextIdx)
+                        : idx;
+                  const depthClass =
+                    status === 'active'
+                      ? 'depth-0'
+                      : dist === 1
+                        ? 'depth-1'
+                        : dist === 2
+                          ? 'depth-2'
+                          : dist <= 4
+                            ? 'depth-3'
+                            : 'depth-far';
+
+                  const pText = primaryTextFor(cue);
+                  const sText = secondaryTextFor(cue);
+
+                  return (
+                    <React.Fragment key={cue.id}>
+                      {showSectionHeader && (
+                        <div
+                          className={`lyric-section-divider intensity-${cue.intensity || 'normal'} ${
+                            activeCue?.section === cue.section ? 'is-current-section' : ''
+                          }`}
+                        >
+                          <span className="sec-pill">{cue.section}</span>
+                          <span className="sec-rule" />
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        ref={(el) => {
+                          if (el) lineRefs.current.set(idx, el);
+                          else lineRefs.current.delete(idx);
+                        }}
+                        className={`lyric-cue-btn ${depthClass} status-${status} intensity-${cue.intensity || 'normal'} ${
+                          isTapTarget ? 'tap-target' : ''
+                        }`}
+                        onClick={() => {
+                          if (tapSync.active) {
+                            onTapStamp();
+                          } else {
+                            onSeekMs(cue.startMs);
+                          }
+                        }}
+                      >
+                        <span className="lyric-time-tag">{formatTime(cue.startMs / 1000)}</span>
+                        <span className="lyric-text-stack">
+                          <KaraokeLine
+                            cue={cue}
+                            text={pText}
+                            isOriginal={primaryTrack === 'original'}
+                            langCode={
+                              primaryTrack.startsWith('lang:')
+                                ? primaryTrack.slice(5)
+                                : song.sourceLanguage
+                            }
+                            status={status}
+                            nowMs={nowMs}
+                            lyricMotion={lyricMotion}
+                            variant="stage"
+                          />
+                          {sText && (
+                            <span className={`lyric-sub-line status-${status}`}>
+                              {sText}
+                            </span>
+                          )}
+                        </span>
+                      </button>
+                    </React.Fragment>
+                  );
+                })}
+                <div className="lyrics-spacer-bottom" />
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}

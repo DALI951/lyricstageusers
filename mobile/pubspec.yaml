@@ -1,0 +1,32 @@
+name: lyricstage_mobile
+description: LyricStage Android music player & karaoke studio with background playback, YouTube Music download, opt-in phone scanner, and bidirectional PC LAN & private GitHub cloud sync.
+publish_to: 'none'
+version: 1.0.0+100
+
+environment:
+  sdk: ^3.7.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  http: ^1.3.0
+  just_audio: ^0.9.46
+  audio_service: ^0.18.19
+  audio_session: ^0.1.25
+  webview_flutter: ^4.10.0
+  webview_flutter_android: ^4.3.2
+  youtube_explode_dart: ^3.1.0
+  permission_handler: ^11.4.0
+  path_provider: ^2.1.5
+  flutter_secure_storage: ^9.2.4
+  shared_preferences: ^2.5.2
+  url_launcher: ^6.3.1
+  cryptography: ^2.7.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true

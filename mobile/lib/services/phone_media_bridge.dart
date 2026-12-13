@@ -1,0 +1,331 @@
+import 'dart:convert';
+import 'dart:io';
+import 'package:flutter/services.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class ScannedAudioItem {
+  final String mediaId;
+  final String stableKey;
+  final String displayName;
+  final String title;
+  final String artist;
+  final String folder;
+  final int durationMs;
+  final int sizeBytes;
+  final String mimeType;
+  final String contentUri;
+
+  const ScannedAudioItem({
+    required this.mediaId,
+    required this.stableKey,
+    required this.displayName,
+    required this.title,
+    required this.artist,
+    required this.folder,
+    required this.durationMs,
+    required this.sizeBytes,
+    required this.mimeType,
+    required this.contentUri,
+  });
+
+  factory ScannedAudioItem.fromMap(Map<dynamic, dynamic> m) => ScannedAudioItem(
+        mediaId: (m['mediaId'] ?? '').toString(),
+        stableKey: (m['stableKey'] ?? '').toString(),
+        displayName: (m['displayName'] ?? '').toString(),
+        title: (m['title'] ?? m['displayName'] ?? 'Untitled').toString(),
+        artist: (m['artist'] ?? '').toString(),
+        folder: (m['folder'] ?? 'Storage').toString(),
+        durationMs: (m['durationMs'] is num) ? (m['durationMs'] as num).toInt() : 0,
+        sizeBytes: (m['sizeBytes'] is num) ? (m['sizeBytes'] as num).toInt() : 0,
+        mimeType: (m['mimeType'] ?? 'audio/mpeg').toString(),
+        contentUri: (m['contentUri'] ?? '').toString(),
+      );
+
+  Map<String, dynamic> toSavedMeta() => {
+        'stableKey': stableKey,
+        'displayName': displayName,
+        'title': title,
+        'folder': folder,
+      };
+}
+
+/// Native Android MediaStore bridge for:
+/// 1) Saving downloaded YouTube audio into public `Music/LyricStage/` folder.
+/// 2) Opt-in phone audio scanning (NEVER auto-imports random MP3s!).
+/// 3) Persistent "Do Not Scan Again" ignore list & imported-key memory.
+class PhoneMediaBridge {
+  static const MethodChannel _ch =
+      MethodChannel('app.lyricstage.users/media_store');
+  static const String _ignoredPrefKey = 'ls_scan_ignored_v1';
+  static const String _importedPrefKey = 'ls_scan_imported_v1';
+  static void Function(String text)? _sharedTextHandler;
+  static bool _channelHandlerBound = false;
+
+  /// Registers a listener for live Android Share-Sheet (`ACTION_SEND`) payloads
+  /// while the app is already running.
+  static void setSharedTextListener(void Function(String text)? onSharedText) {
+    _sharedTextHandler = onSharedText;
+    if (!_channelHandlerBound) {
+      _channelHandlerBound = true;
+      _ch.setMethodCallHandler((call) async {
+        if (call.method == 'onSharedText') {
+          final text = (call.arguments ?? '').toString().trim();
+          if (text.isNotEmpty) {
+            _sharedTextHandler?.call(text);
+          }
+        }
+      });
+    }
+  }
+
+  /// Returns and clears any Android Share-Sheet text that launched the app.
+  static Future<String?> consumeInitialSharedText() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      final text = await _ch.invokeMethod<String>('consumeInitialSharedText');
+      final clean = text?.trim() ?? '';
+      return clean.isEmpty ? null : clean;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Toggles Android `FLAG_KEEP_SCREEN_ON` (used while singing on the Stage tab).
+  static Future<void> setKeepScreenOn(bool enabled) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _ch.invokeMethod<bool>('setKeepScreenOn', {'enabled': enabled});
+    } catch (_) {}
+  }
+
+  static Future<bool> requestAudioScanPermission() async {
+    if (!Platform.isAndroid) return true;
+    // Android 13+ uses READ_MEDIA_AUDIO (Permission.audio); older Android uses storage.
+    final audioStatus = await Permission.audio.request();
+    if (audioStatus.isGranted) return true;
+    final storageStatus = await Permission.storage.request();
+    return storageStatus.isGranted;
+  }
+
+  static Future<void> requestNotificationPermissionIfNeeded() async {
+    if (!Platform.isAndroid) return;
+    try {
+      final st = await Permission.notification.status;
+      if (st.isDenied) {
+        await Permission.notification.request();
+      }
+    } catch (_) {}
+  }
+
+  static Future<List<ScannedAudioItem>> scanDeviceAudio() async {
+    if (!Platform.isAndroid) return const [];
+    final raw = await _ch.invokeMethod<List<dynamic>>('scanAudioFiles');
+    if (raw == null) return const [];
+    return raw
+        .whereType<Map>()
+        .map(ScannedAudioItem.fromMap)
+        .toList();
+  }
+
+  /// Copies a downloaded track into the phone's public `Music/LyricStage/` folder
+  /// using Android MediaStore (Android 10–15 scoped-storage safe!).
+  static Future<({String displayPath, String contentUri, String fileName})?>
+      saveToPublicMusicFolder({
+    required String sourcePath,
+    required String fileName,
+    required String mimeType,
+    String title = '',
+    String artist = '',
+    String subFolder = 'LyricStage',
+  }) async {
+    if (!Platform.isAndroid) return null;
+    try {
+      final res = await _ch.invokeMethod<Map<dynamic, dynamic>>(
+        'saveToMusicFolder',
+        {
+          'sourcePath': sourcePath,
+          'fileName': fileName,
+          'mimeType': mimeType,
+          'title': title,
+          'artist': artist,
+          'subFolder': subFolder,
+        },
+      );
+      if (res == null) return null;
+      return (
+        displayPath: (res['displayPath'] ?? 'Music/$subFolder/$fileName').toString(),
+        contentUri: (res['contentUri'] ?? '').toString(),
+        fileName: (res['fileName'] ?? fileName).toString(),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<int> copyContentUriToFile(String contentUri, String destPath) async {
+    final len = await _ch.invokeMethod<num>('copyContentUriToFile', {
+      'contentUri': contentUri,
+      'destPath': destPath,
+    });
+    return (len ?? 0).toInt();
+  }
+
+  static Future<({File file, String name})?> pickSingleAudioFile() async {
+    if (!Platform.isAndroid) return null;
+    final res = await _ch.invokeMethod<Map<dynamic, dynamic>>('pickAudioFile');
+    if (res == null) return null;
+    final p = (res['path'] ?? '').toString();
+    if (p.isEmpty) return null;
+    return (file: File(p), name: (res['name'] ?? 'track.mp3').toString());
+  }
+
+  static Future<({File file, String name})?> pickSingleImageFile() async {
+    if (!Platform.isAndroid) return null;
+    final res = await _ch.invokeMethod<Map<dynamic, dynamic>>('pickImageFile');
+    if (res == null) return null;
+    final p = (res['path'] ?? '').toString();
+    if (p.isEmpty) return null;
+    return (file: File(p), name: (res['name'] ?? 'cover.jpg').toString());
+  }
+
+  /// Extracts pure compressed audio (.m4a) from a muxed MP4 using Android's native
+  /// MediaExtractor + MediaMuxer (fast, zero re-encoding).
+  static Future<int> extractAudioFromMp4({
+    required String sourcePath,
+    required String destPath,
+  }) async {
+    if (!Platform.isAndroid) return 0;
+    final len = await _ch.invokeMethod<num>('extractAudioFromMp4', {
+      'sourcePath': sourcePath,
+      'destPath': destPath,
+    });
+    return (len ?? 0).toInt();
+  }
+
+  /// Downloads audio on-device via bundled `yt-dlp` (youtubedl-android).
+  /// Works standalone on Android for YouTube, Suno, and hundreds of sites even
+  /// when `youtube_explode_dart` is rejected with HTTP 403 / bot checks.
+  static Future<({File file, String ext, int sizeBytes})?> ytDlpDownloadAudio({
+    required String url,
+    required String outputDir,
+    String filePrefix = 'ytdlp_audio',
+    bool autoUpdateOnRetry = true,
+  }) async {
+    if (!Platform.isAndroid) return null;
+    final res = await _ch.invokeMethod<Map<dynamic, dynamic>>(
+      'ytDlpDownloadAudio',
+      {
+        'url': url,
+        'outputDir': outputDir,
+        'filePrefix': filePrefix,
+        'autoUpdateOnRetry': autoUpdateOnRetry,
+      },
+    );
+    if (res == null) return null;
+    final p = (res['path'] ?? '').toString();
+    if (p.isEmpty) return null;
+    final extRaw = (res['ext'] ?? '.m4a').toString().toLowerCase();
+    final ext = extRaw.startsWith('.') ? extRaw : '.$extRaw';
+    final sz = (res['sizeBytes'] is num) ? (res['sizeBytes'] as num).toInt() : 0;
+    return (file: File(p), ext: ext, sizeBytes: sz);
+  }
+
+  /// Updates the on-device `yt-dlp` binary directly from GitHub releases.
+  static Future<({String status, String version})> ytDlpUpdate({
+    bool nightly = false,
+  }) async {
+    if (!Platform.isAndroid) {
+      return (status: 'UNSUPPORTED', version: '');
+    }
+    final res = await _ch.invokeMethod<Map<dynamic, dynamic>>(
+      'ytDlpUpdate',
+      {'nightly': nightly},
+    );
+    return (
+      status: (res?['status'] ?? 'DONE').toString(),
+      version: (res?['version'] ?? '').toString(),
+    );
+  }
+
+  static Future<String> ytDlpVersion() async {
+    if (!Platform.isAndroid) return '';
+    try {
+      final v = await _ch.invokeMethod<String>('ytDlpVersion');
+      return (v ?? '').trim();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  static Future<bool> canInstallPackages() async {
+    if (!Platform.isAndroid) return false;
+    final ok = await _ch.invokeMethod<bool>('canInstallPackages');
+    return ok == true;
+  }
+
+  /// Launches Android's package installer for a downloaded APK via FileProvider.
+  /// Returns `'launched'` or `'needs_permission'` (after opening unknown-apps settings).
+  static Future<String> installApk(String apkPath) async {
+    if (!Platform.isAndroid) {
+      throw Exception('APK install is only supported on Android.');
+    }
+    final status = await _ch.invokeMethod<String>('installApk', {
+      'apkPath': apkPath,
+    });
+    return status ?? 'launched';
+  }
+
+  // ---- Persistent "Never Scan Again" ignore list ----
+
+  static Future<Map<String, Map<String, dynamic>>> loadIgnoredMap() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_ignoredPrefKey);
+    if (raw == null || raw.isEmpty) return {};
+    try {
+      final parsed = jsonDecode(raw) as Map;
+      return {
+        for (final e in parsed.entries)
+          if (e.value is Map)
+            e.key.toString(): Map<String, dynamic>.from(e.value as Map),
+      };
+    } catch (_) {
+      return {};
+    }
+  }
+
+  static Future<void> addIgnoredItems(Iterable<ScannedAudioItem> items) async {
+    final map = await loadIgnoredMap();
+    for (final it in items) {
+      map[it.stableKey] = it.toSavedMeta();
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_ignoredPrefKey, jsonEncode(map));
+  }
+
+  static Future<void> removeIgnoredKey(String stableKey) async {
+    final map = await loadIgnoredMap();
+    map.remove(stableKey);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_ignoredPrefKey, jsonEncode(map));
+  }
+
+  static Future<void> clearAllIgnored() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_ignoredPrefKey);
+  }
+
+  // ---- Persistent already-imported keys (prevents showing tracks already added) ----
+
+  static Future<Set<String>> loadImportedKeys() async {
+    final prefs = await SharedPreferences.getInstance();
+    return (prefs.getStringList(_importedPrefKey) ?? const []).toSet();
+  }
+
+  static Future<void> markImportedKeys(Iterable<String> keys) async {
+    final set = await loadImportedKeys();
+    set.addAll(keys);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(_importedPrefKey, set.toList());
+  }
+}

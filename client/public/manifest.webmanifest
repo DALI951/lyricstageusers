@@ -1,0 +1,17 @@
+{
+  "name": "LyricStage — Mood-Adaptive Karaoke Studio",
+  "short_name": "LyricStage",
+  "description": "Mood-adaptive karaoke & lyric studio for Suno AI, YouTube, and local audio with vocal remover, EQ, English translation & phonetic sing-along.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0d0714",
+  "theme_color": "#ff8cc6",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

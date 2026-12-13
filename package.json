@@ -1,0 +1,105 @@
+{
+  "name": "lyricstageusers",
+  "version": "1.0.0",
+  "description": "Mood-adaptive karaoke & lyric studio for Suno AI links, YouTube videos, and local audio with real-time vocal remover, 5-band EQ, English translation, phonetic sing-along subtitles, HD lyric posters, and AI song insights.",
+  "main": "desktop/main.cjs",
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:server": "node --watch server/index.js",
+    "dev:client": "vite --config client/vite.config.js",
+    "build": "vite build --config client/vite.config.js",
+    "build:extension": "node scripts/pack-extension-crx.mjs",
+    "start": "node server/index.js",
+    "start:lan": "node -e \"process.env.LYRICSTAGE_LAN='1'; import('./server/index.js')\"",
+    "launch": "node scripts/launch.mjs",
+    "desktop": "npm run build && electron .",
+    "build:desktop": "npm run build:extension && vite build --config client/vite.config.js && electron-builder --win nsis portable --publish never",
+    "build:desktop:portable": "npm run build:extension && vite build --config client/vite.config.js && electron-builder --win portable --publish never",
+    "test": "node --test tests/*.test.js"
+  },
+  "build": {
+    "appId": "com.lyricstage.users",
+    "productName": "LyricStage",
+    "directories": {
+      "output": "dist-desktop"
+    },
+    "files": [
+      "desktop/**/*",
+      "server/**/*",
+      "client/dist/**/*",
+      "package.json",
+      "!data/**/*",
+      "!directory-api/**/*",
+      "!mobile/**/*",
+      "!extension/**/*",
+      "!docs/**/*",
+      "!tests/**/*"
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "node_modules/ffmpeg-static/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "extension",
+        "to": "extension"
+      },
+      {
+        "from": "dist-extension",
+        "to": "extension"
+      },
+      {
+        "from": "desktop/install-extension.ps1",
+        "to": "scripts/install-extension.ps1"
+      }
+    ],
+    "win": {
+      "icon": "desktop/assets/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "LyricStage",
+      "artifactName": "LyricStage-Setup-${version}.exe",
+      "include": "desktop/installer.nsh",
+      "deleteAppDataOnUninstall": false,
+      "perMachine": false,
+      "allowElevation": true,
+      "runAfterFinish": true
+    },
+    "portable": {
+      "artifactName": "LyricStage-Portable-${version}.exe"
+    }
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "ffmpeg-static": "^5.3.0",
+    "multer": "^2.0.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.5.2",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "vite": "^6.3.5"
+  }
+}

@@ -1,0 +1,158 @@
+name: Build & Release LyricStage
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-and-extension:
+    name: Test & Package Windows + Browser Extension
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - run: npm run build:desktop
+
+      - name: Package standalone Windows EXE, portable ZIP & Extension ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Get-ChildItem "dist-desktop\*.exe" -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item $_.FullName "dist\" -Force
+          }
+          if (Test-Path "dist-extension\lyricstage-extension.crx") {
+            Copy-Item "dist-extension\lyricstage-extension.crx" "dist\lyricstage-extension.crx" -Force
+          }
+          Compress-Archive -Path "extension\*" -DestinationPath "dist\lyricstage-extension.zip" -Force
+
+          # Legacy portable ZIP (source-layout) so older in-app updaters (<=2.4.5) can self-update.
+          # Must have server/index.js at ZIP ROOT (old updater checks for it there). Preserves user data/ on target.
+          $stage = "dist-portable"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          foreach ($d in @('server','scripts','extension','docs')) {
+            if (Test-Path $d) { Copy-Item $d "$stage/$d" -Recurse -Force }
+          }
+          # Only the BUILT client is needed (the old updater mirrors client\dist).
+          # Copying all of client/ and then client/dist again nested it as client/dist/dist.
+          if (Test-Path 'client/dist') {
+            New-Item -ItemType Directory -Force -Path "$stage/client" | Out-Null
+            Copy-Item 'client/dist' "$stage/client/dist" -Recurse -Force
+          }
+          foreach ($f in @('package.json','package-lock.json','README.md')) {
+            if (Test-Path $f) { Copy-Item $f "$stage/" -Force }
+          }
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/lyricstage-windows-portable.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lyricstage-windows
+          path: dist/*
+          retention-days: 14
+
+  build-android-apk:
+    name: Test & Build Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.5'
+          channel: 'stable'
+          cache: true
+
+      - name: Flutter pub get, analyze & test
+        working-directory: mobile
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+
+      - name: Decode Android release signing keystore (if configured)
+        if: ${{ env.ANDROID_KEYSTORE_B64 != '' }}
+        working-directory: mobile/android
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          printf '%s' "$ANDROID_KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > app/lyricstage-release.jks
+          CLEAN_SP=$(printf '%s' "$ANDROID_STORE_PASSWORD" | tr -d '\r\n')
+          CLEAN_AL=$(printf '%s' "$ANDROID_KEY_ALIAS" | tr -d '\r\n')
+          CLEAN_KP=$(printf '%s' "$ANDROID_KEY_PASSWORD" | tr -d '\r\n')
+          printf 'storeFile=lyricstage-release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' "$CLEAN_SP" "$CLEAN_AL" "$CLEAN_KP" > key.properties
+
+      - name: Build Android release APK
+        working-directory: mobile
+        env:
+          ACCOUNT_DIRECTORY_URL: ${{ secrets.ACCOUNT_DIRECTORY_URL }}
+        run: |
+          APP_VERSION="$(grep '^version:' pubspec.yaml | sed 's/^version: *//; s/+.*$//' | tr -d '\r')"
+          echo "Building APK v$APP_VERSION"
+          if [ -n "$ACCOUNT_DIRECTORY_URL" ]; then
+            flutter build apk --release --dart-define=APP_VERSION="$APP_VERSION" --dart-define=ACCOUNT_DIRECTORY_URL="$ACCOUNT_DIRECTORY_URL"
+          else
+            flutter build apk --release --dart-define=APP_VERSION="$APP_VERSION"
+          fi
+
+      - name: Stage APK artifact
+        run: |
+          mkdir -p dist-android
+          cp mobile/build/app/outputs/flutter-apk/app-release.apk dist-android/lyricstage-android.apk
+          if [[ "$GITHUB_REF_NAME" == v* ]]; then
+            cp dist-android/lyricstage-android.apk "dist-android/lyricstage-android-$GITHUB_REF_NAME.apk"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lyricstage-android
+          path: dist-android/*
+          retention-days: 14
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows-and-extension, build-android-apk]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: lyricstage-windows
+          path: release-files
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: lyricstage-android
+          path: release-files
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-files
+        run: sha256sum * > SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: "LyricStage ${{ github.ref_name }} — Karaoke Studio, Extension & Android APK"
+          files: release-files/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true

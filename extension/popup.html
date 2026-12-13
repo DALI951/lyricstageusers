@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>LyricStage Sender</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="card">
+      <header class="head">
+        <div class="brand">
+          <span class="glyph">♪</span>
+          <div>
+            <h1>LyricStage</h1>
+            <p class="sub">YouTube &amp; Suno Sender</p>
+          </div>
+        </div>
+        <span id="status-pill" class="pill checking">Checking…</span>
+      </header>
+
+      <section id="track-box" class="track-box">
+        <div class="track-kind" id="track-kind">Current Tab</div>
+        <div class="track-title" id="track-title">Open a YouTube video or Suno song</div>
+        <div class="track-url" id="track-url"></div>
+      </section>
+
+      <button id="send-btn" class="btn-primary" disabled>
+        Send &amp; Auto-Treat in LyricStage
+      </button>
+
+      <div id="feedback" class="feedback" hidden></div>
+
+      <div class="toggles">
+        <label class="toggle">
+          <input type="checkbox" id="opt-autosync" checked />
+          <span>Auto-download Suno MP3 &amp; sync lyrics</span>
+        </label>
+        <label class="toggle">
+          <input type="checkbox" id="opt-open" checked />
+          <span>Focus LyricStage tab after sending</span>
+        </label>
+        <label class="toggle">
+          <input type="checkbox" id="opt-skipcc" />
+          <span>YouTube: skip side captions (video only)</span>
+        </label>
+      </div>
+
+      <div class="server-row">
+        <input id="server-url" type="text" placeholder="http://127.0.0.1:4785" />
+        <button id="open-btn" class="btn-ghost" type="button">Open App</button>
+      </div>
+    </div>
+    <script src="popup.js"></script>
+  </body>
+</html>

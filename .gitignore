@@ -1,0 +1,14 @@
+node_modules/
+client/dist/
+data/
+.env
+*.log
+.DS_Store
+Thumbs.db
+
+dist/
+dist-desktop/
+dist-extension/
+release-stage/
+directory-api/config.php
+directory-api/storage/
