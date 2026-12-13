@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import KaraokeLine from './KaraokeLine.jsx';
 import VisualizerCanvas from './VisualizerCanvas.jsx';
-import { formatTime, resolveTrackText } from '../lib/karaoke.js';
+import { computeSongPace, formatTime, resolveTrackText } from '../lib/karaoke.js';
 
 function TimingBadge({ timingSource, syncConfidence }) {
   if (timingSource === 'ai-word') {
@@ -104,6 +104,7 @@ export default function KaraokeStage({
   isPlaying,
   isViewingPlaying = true,
   hasAudio,
+  audioCadenceMap = null,
   metricsRef,
   videoSlotRef = null,
   ytOverlayHost = null,
@@ -138,6 +139,7 @@ export default function KaraokeStage({
   const [lyricFilter, setLyricFilter] = useState('');
 
   const cues = song?.cues || [];
+  const songPace = useMemo(() => computeSongPace(cues, song?.bpm), [cues, song?.bpm]);
   const pinnedSet = useMemo(() => new Set(song?.pinnedCueIds || []), [song?.pinnedCueIds]);
   const sectionJumpList = useMemo(() => {
     const groups = [];
@@ -273,6 +275,9 @@ export default function KaraokeStage({
               text={primaryTextFor(activeCue)}
               isOriginal={primaryTrack === 'original'}
               langCode={primaryTrack.startsWith('lang:') ? primaryTrack.slice(5) : song.sourceLanguage}
+              nextCueStartMs={activeIdx >= 0 && activeIdx + 1 < cues.length ? cues[activeIdx + 1].startMs : null}
+              songPace={songPace}
+              audioCadence={audioCadenceMap?.get(activeCue.id) || null}
               status="active"
               nowMs={nowMs}
               lyricMotion={lyricMotion}
@@ -490,6 +495,9 @@ export default function KaraokeStage({
                   text={primaryTextFor(activeCue)}
                   isOriginal={primaryTrack === 'original'}
                   langCode={primaryTrack.startsWith('lang:') ? primaryTrack.slice(5) : song.sourceLanguage}
+                  nextCueStartMs={activeIdx >= 0 && activeIdx + 1 < cues.length ? cues[activeIdx + 1].startMs : null}
+                  songPace={songPace}
+                  audioCadence={audioCadenceMap?.get(activeCue.id) || null}
                   status="active"
                   nowMs={nowMs}
                   lyricMotion={lyricMotion}
@@ -900,6 +908,9 @@ export default function KaraokeStage({
                                   ? primaryTrack.slice(5)
                                   : song.sourceLanguage
                               }
+                              nextCueStartMs={idx + 1 < cues.length ? cues[idx + 1].startMs : null}
+                              songPace={songPace}
+                              audioCadence={audioCadenceMap?.get(cue.id) || null}
                               status={status}
                               nowMs={nowMs}
                               lyricMotion={lyricMotion}

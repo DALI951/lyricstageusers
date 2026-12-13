@@ -108,6 +108,16 @@ class PlayerController extends ChangeNotifier {
   double _ytLastSec = 0;
   DateTime _ytLastPoll = DateTime.now();
 
+  // Sub-frame audio clock interpolation so karaoke highlighting sweeps smoothly
+  // at ~50fps between ExoPlayer's native position update ticks.
+  double _audioAnchorSec = -1;
+  DateTime _audioAnchorAt = DateTime.now();
+
+  void _resetAudioClockAnchor([double? sec]) {
+    _audioAnchorSec = sec ?? -1;
+    _audioAnchorAt = DateTime.now();
+  }
+
   PlayerController(this.repo, {this.sync, AudioPlayer? audio, this.session})
       : _audio = audio ?? AudioPlayer(handleInterruptions: false),
         _ownsAudio = audio == null {
@@ -246,6 +256,7 @@ class PlayerController extends ChangeNotifier {
       }
       if (isPlaying != st.playing) {
         isPlaying = st.playing;
+        _resetAudioClockAnchor();
         _maybeRecordPlay();
         if (!isPlaying) unawaited(persistPlaybackState(force: true));
         _publishSessionState();
@@ -270,7 +281,7 @@ class PlayerController extends ChangeNotifier {
       },
     );
 
-    _clockTimer = Timer.periodic(const Duration(milliseconds: 55), (_) {
+    _clockTimer = Timer.periodic(const Duration(milliseconds: 20), (_) {
       final now = DateTime.now();
       final dt = min(0.25, now.difference(_lastTick).inMicroseconds / 1e6);
       _lastTick = now;
@@ -279,6 +290,7 @@ class PlayerController extends ChangeNotifier {
       if (deck == null || !isPlaying) {
         // Paused time must never count as "frozen" once playback resumes.
         _watchAt = now;
+        _resetAudioClockAnchor();
         return;
       }
 
@@ -301,10 +313,28 @@ class PlayerController extends ChangeNotifier {
         }
         notifyListeners();
       } else {
-        final pos = _audio.position.inMilliseconds / 1000.0;
-        _guardStall(pos);
-        currentSec = pos;
-        if (hasActiveLoop && pos >= loopB! && !_loopSeeking) {
+        final rawPos = _audio.position.inMilliseconds / 1000.0;
+        _guardStall(rawPos);
+        final isReady =
+            _audio.processingState == ProcessingState.ready && _audio.playing;
+        if (!isReady) {
+          _resetAudioClockAnchor(rawPos);
+          currentSec = rawPos;
+        } else {
+          if (_audioAnchorSec < 0 || (rawPos - _audioAnchorSec).abs() > 0.001) {
+            _audioAnchorSec = rawPos;
+            _audioAnchorAt = now;
+            currentSec = rawPos;
+          } else {
+            final extra = min(
+              0.09,
+              now.difference(_audioAnchorAt).inMicroseconds / 1e6,
+            );
+            final maxD = durationSec > 0 ? durationSec : rawPos + 0.1;
+            currentSec = min(maxD, _audioAnchorSec + extra * playbackRate);
+          }
+        }
+        if (hasActiveLoop && rawPos >= loopB! && !_loopSeeking) {
           _triggerLoopSeek();
         }
         _maybePersistPlaybackPosition();
@@ -779,6 +809,7 @@ class PlayerController extends ChangeNotifier {
         if (clampedStart > 0) {
           await _audio.seek(Duration(milliseconds: (clampedStart * 1000).round()));
         }
+        _resetAudioClockAnchor(clampedStart);
         // IMPORTANT: Do NOT await `_audio.play()` — in `just_audio`, the returned Future
         // stays pending until playback is paused or reaches the end of the track!
         unawaited(
@@ -880,6 +911,7 @@ class PlayerController extends ChangeNotifier {
     final maxD = durationSec > 0 ? durationSec : (deck.durationSec > 0 ? deck.durationSec : 3600.0);
     final clamped = sec.clamp(0.0, maxD);
     currentSec = clamped;
+    _resetAudioClockAnchor(clamped);
     if (isPlayingYouTube) {
       _ytLastSec = clamped;
       _ytLastPoll = DateTime.now();
@@ -918,6 +950,7 @@ class PlayerController extends ChangeNotifier {
 
   Future<void> setPlaybackRate(double rate) async {
     playbackRate = rate.clamp(0.5, 2.0);
+    _resetAudioClockAnchor();
     try {
       await _audio.setSpeed(playbackRate);
     } catch (_) {}

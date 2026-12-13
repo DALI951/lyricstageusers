@@ -96,6 +96,7 @@ import {
 } from './lib/music-folder.js';
 import { parseSubtitleAuto } from './lib/subtitle-io.js';
 import { resolveLocalTrackLyrics } from './lib/local-lyrics.js';
+import { refineCuesWithAudioCadence } from './lib/vocal-cadence.js';
 import {
   computeFileSha256,
   downloadFileResumable,
@@ -3044,9 +3045,16 @@ app.post('/api/songs/:id/sync', async (req, res) => {
               nextTracks.english = enSelf;
             }
 
+            let finalCues = info.cues;
+            const localYtAudio = song.audioFile ? getMediaFilePath(song.id, song.audioFile) : null;
+            if (timingSource !== 'yt-karaoke' && localYtAudio && fs.existsSync(localYtAudio)) {
+              const ref = await refineCuesWithAudioCadence(finalCues, localYtAudio).catch(() => null);
+              if (ref?.cues) finalCues = ref.cues;
+            }
+
             const updated = updateSong(song.id, {
-              cues: info.cues,
-              rawLyrics: info.cues.map((c) => c.text).join('\n'),
+              cues: finalCues,
+              rawLyrics: finalCues.map((c) => c.text).join('\n'),
               tracks: nextTracks,
               sourceLanguage: info.sourceLanguage,
               captionTier: info.captionTier,
@@ -3127,6 +3135,13 @@ app.post('/api/songs/:id/sync', async (req, res) => {
       });
     }
 
+    const hasTrustedLineGuides = Boolean(
+      Array.isArray(song.cues) &&
+        song.cues.length > 0 &&
+        song.timingSource &&
+        song.timingSource !== 'bpm' &&
+        song.timingSource !== 'none'
+    );
     const result = await syncLyricsWithAudio({
       apiKey,
       model,
@@ -3136,6 +3151,7 @@ app.post('/api/songs/:id/sync', async (req, res) => {
       durationSec: song.durationSec,
       title: song.title,
       styleTags: song.styleTags,
+      trustGuideWindows: hasTrustedLineGuides,
     });
 
     const patch = {
@@ -3167,6 +3183,28 @@ app.post('/api/songs/:id/sync', async (req, res) => {
       error: err?.message || 'AI vocal sync failed.',
       code: err?.code || 'SYNC_ERROR',
     });
+  }
+});
+
+// Offline Audio Vocal-Cadence Refinement (FFmpeg, zero API cost — persists refined beats for PC & synced Android!)
+app.post('/api/songs/:id/audio-cadence', async (req, res) => {
+  try {
+    const song = getSong(req.params.id);
+    if (!song) return res.status(404).json({ error: 'Song not found.' });
+    const audioPath = song.audioFile ? getMediaFilePath(song.id, song.audioFile) : null;
+    if (!audioPath || !fs.existsSync(audioPath)) {
+      return res.status(400).json({ error: 'Attach or download audio first to analyze vocal cadence.' });
+    }
+    if (!Array.isArray(song.cues) || song.cues.length === 0) {
+      return res.status(400).json({ error: 'This song has no lyric cues yet.' });
+    }
+    const { cues, refinedCount } = await refineCuesWithAudioCadence(song.cues, audioPath, {
+      overwriteExistingBeats: Boolean(req.body?.force),
+    });
+    const updated = updateSong(song.id, { cues });
+    res.json({ ok: true, refinedCount, song: updated });
+  } catch (err) {
+    res.status(500).json({ error: err?.message || 'Audio cadence analysis failed.' });
   }
 });
 

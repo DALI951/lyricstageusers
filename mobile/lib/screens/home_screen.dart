@@ -2993,6 +2993,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                               child: _buildLyricLine(
                                 song: song,
                                 cue: cue,
+                                nextCueStartMs: i + 1 < song.cues.length
+                                    ? song.cues[i + 1].startMs
+                                    : null,
                                 text: text,
                                 isActive: isActive,
                                 isPast: isPast,
@@ -3107,13 +3110,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Widget _buildLyricLine({
     required SongRecord song,
     required LyricCue cue,
+    int? nextCueStartMs,
     required String text,
     required bool isActive,
     required bool isPast,
     required int nowMs,
     required SongPalette pal,
   }) {
-    final schedule = _scheduleFor(song, cue, text);
+    final schedule = _scheduleFor(song, cue, text, nextCueStartMs);
     final secKey = widget.player.secondaryTrack;
     final showSecondary =
         secKey != 'none' && secKey != widget.player.primaryTrack;
@@ -3153,16 +3157,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
-  /// Word timelines are cached for the WHOLE song + selected track: the lyric
-  /// list rebuilds every ~55 ms while a song plays, so re-tokenizing ~100 lines
-  /// on every tick would burn battery and drop frames.
+  /// Word timelines & song tempo are cached for the WHOLE song + selected track:
+  /// the lyric list rebuilds smoothly while a song plays, so re-tokenizing ~100
+  /// lines on every frame would burn battery and drop frames.
   String _scheduleOwner = '';
+  SongPace? _scheduleSongPace;
   Map<int, KaraokeSchedule> _schedules = {};
 
-  KaraokeSchedule _scheduleFor(SongRecord song, LyricCue cue, String text) {
-    final owner = '${song.id}|${widget.player.primaryTrack}|${song.cues.length}';
+  KaraokeSchedule _scheduleFor(
+    SongRecord song,
+    LyricCue cue,
+    String text,
+    int? nextCueStartMs,
+  ) {
+    final owner =
+        '${song.id}|${widget.player.primaryTrack}|${song.cues.length}|${song.updatedAt}';
     if (owner != _scheduleOwner) {
       _scheduleOwner = owner;
+      _scheduleSongPace = computeSongPace(song.cues, bpm: song.bpm);
       _schedules = {};
     }
     return _schedules.putIfAbsent(
@@ -3171,6 +3183,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         cue: cue,
         displayText: text,
         isOriginalTrack: widget.player.primaryTrack == 'original',
+        nextCueStartMs: nextCueStartMs,
+        songPace: _scheduleSongPace,
       ),
     );
   }

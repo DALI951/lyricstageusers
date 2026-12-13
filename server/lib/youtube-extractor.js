@@ -296,6 +296,14 @@ export function parseVtt(vttText) {
       words: null,
     });
   }
+  // Clamp rolling overlapping VTT captions so lines never sweep at half-speed past nextStart!
+  for (let k = 0; k < cues.length - 1; k++) {
+    const nextStart = cues[k + 1].startMs;
+    if (cues[k].endMs > nextStart && nextStart > cues[k].startMs + 200) {
+      cues[k].endMs = nextStart;
+      cues[k].vocalEndMs = nextStart;
+    }
+  }
   return { cues, palette: null, hasKaraokeBeats: false };
 }
 

@@ -5,7 +5,9 @@ import {
   alignCuesToTranscriptWords,
   buildCuesFromTranscriptWords,
   parseDurationOffsetMs,
+  repairAndScoreWordTimings,
 } from './word-aligner.js';
+import { refineCuesWithAudioCadence } from './vocal-cadence.js';
 import { mergeAiMood } from './mood-engine.js';
 
 const V1_INTERACTIONS = 'https://generativelanguage.googleapis.com/v1/interactions';
@@ -333,6 +335,7 @@ export async function syncLyricsWithAudio({
   durationSec = 0,
   title = '',
   styleTags = '',
+  trustGuideWindows = false,
 }) {
   const cleanKey = String(apiKey || '').trim();
   if (!cleanKey) {
@@ -405,39 +408,49 @@ export async function syncLyricsWithAudio({
         const wordAnns = extractWordAnnotations(tJson);
         if (wordAnns.length >= 4) {
           if (cues.length === 0) {
-            const built = buildCuesFromTranscriptWords(wordAnns);
-            return {
-              cues: built,
-              timingSource: 'ai-word',
-              confidence: 0.9,
-              modelUsed: 'gemini-3.5-transcribe',
-              transcriptWordCount: wordAnns.length,
-              matchedCount: wordAnns.length,
-              totalCount: wordAnns.length,
-            };
+            const builtRaw = buildCuesFromTranscriptWords(wordAnns);
+            const builtScored = repairAndScoreWordTimings(builtRaw, durationSec);
+            if (builtScored.timingQuality !== 'collapsed') {
+              return {
+                cues: builtScored.cues,
+                timingSource: 'ai-word',
+                confidence: 0.9,
+                modelUsed: 'gemini-3.5-transcribe',
+                transcriptWordCount: wordAnns.length,
+                matchedCount: wordAnns.length,
+                totalCount: wordAnns.length,
+              };
+            }
+            transcribeError = `word timestamps burst-collapsed (${builtScored.medianCps} cps) — switching to multimodal audio aligner`;
+          } else {
+            const aligned = alignCuesToTranscriptWords(cues, wordAnns, durationSec, {
+              trustGuideWindows,
+            });
+            if (aligned.confidence >= 0.42 && aligned.timingQuality !== 'collapsed') {
+              return {
+                cues: aligned.cues,
+                timingSource: 'ai-word',
+                confidence: aligned.confidence,
+                modelUsed: 'gemini-3.5-transcribe',
+                transcriptWordCount: wordAnns.length,
+                matchedCount: aligned.matchedCount,
+                totalCount: aligned.totalCount,
+              };
+            }
+            if (aligned.timingQuality === 'collapsed') {
+              transcribeError = `word timestamps burst-collapsed (${aligned.medianCps} cps) — switching to multimodal audio aligner`;
+            } else {
+              bestResult = {
+                cues: aligned.cues,
+                timingSource: 'ai-word',
+                confidence: aligned.confidence,
+                modelUsed: 'gemini-3.5-transcribe',
+                transcriptWordCount: wordAnns.length,
+                matchedCount: aligned.matchedCount,
+                totalCount: aligned.totalCount,
+              };
+            }
           }
-
-          const aligned = alignCuesToTranscriptWords(cues, wordAnns, durationSec);
-          if (aligned.confidence >= 0.42) {
-            return {
-              cues: aligned.cues,
-              timingSource: 'ai-word',
-              confidence: aligned.confidence,
-              modelUsed: 'gemini-3.5-transcribe',
-              transcriptWordCount: wordAnns.length,
-              matchedCount: aligned.matchedCount,
-              totalCount: aligned.totalCount,
-            };
-          }
-          bestResult = {
-            cues: aligned.cues,
-            timingSource: 'ai-word',
-            confidence: aligned.confidence,
-            modelUsed: 'gemini-3.5-transcribe',
-            transcriptWordCount: wordAnns.length,
-            matchedCount: aligned.matchedCount,
-            totalCount: aligned.totalCount,
-          };
         }
       } else {
         transcribeError = await tRes.text().catch(() => `HTTP ${tRes.status}`);
@@ -526,16 +539,19 @@ export async function syncLyricsWithAudio({
         })
         .sort((a, b) => a.startMs - b.startMs);
 
-      return {
+      const refinedEmpty = await refineCuesWithAudioCadence(outCues, audioPath).catch(() => ({
         cues: outCues,
+      }));
+      return {
+        cues: refinedEmpty.cues,
         sourceLanguage: parsed.language || 'auto',
         timingSource: 'ai-line',
-        confidence: 0.78,
+        confidence: 0.82,
         modelUsed,
       };
     }
 
-    // Align known structured lines against the audio
+    // Align known structured lines against the audio (with optional mid-line tempo/pause anchors!)
     const numberedLines = cues
       .map((c, idx) => `${idx}|${c.section ? `[${c.section}] ` : ''}${c.text}`)
       .join('\n');
@@ -552,6 +568,11 @@ export async function syncLyricsWithAudio({
               i: { type: 'integer', description: 'Exact 0-based line index.' },
               s: { type: 'number', description: 'Exact vocal start time in seconds (e.g. 12.35).' },
               e: { type: 'number', description: 'Exact vocal end time in seconds (e.g. 15.80).' },
+              m: {
+                type: 'number',
+                description:
+                  'Optional exact second when the singer reaches roughly halfway through this line (include whenever a line speeds up, slows down, or pauses mid-line).',
+              },
             },
             required: ['i', 's', 'e'],
           },
@@ -569,7 +590,7 @@ export async function syncLyricsWithAudio({
         const body = {
           model: activeModel,
           system_instruction:
-            'You are a precision karaoke forced-aligner. Listen closely to the exact vocal timing of this song from 0.0s to the end. For EVERY numbered lyric line (0 to N-1), output the exact second `s` when the singer starts the first syllable and `e` when the singer finishes the last syllable. Pay special attention to instrumental intros, pauses between verses/choruses, repeated choruses, and held final notes. Timestamps must be strictly non-decreasing and realistic.',
+            'You are a precision karaoke forced-aligner. Listen closely to the exact vocal timing of this song from 0.0s to the end. For EVERY numbered lyric line (0 to N-1), output the exact second `s` when the singer starts the first syllable, `e` when the singer finishes the last syllable, and `m` (the exact second at the midpoint of the line when pacing shifts, speeds up, slows down, or pauses mid-line). Pay special attention to instrumental intros, pauses between verses/choruses, fast rap sections vs slow held notes, and repeated choruses. Timestamps must be strictly non-decreasing and realistic.',
           input: [
             {
               type: 'text',
@@ -597,6 +618,7 @@ export async function syncLyricsWithAudio({
         timingByIdx.set(row.i, {
           s: Math.max(0, Math.round(row.s * 1000)),
           e: Math.max(0, Math.round(row.e * 1000)),
+          m: typeof row.m === 'number' && Number.isFinite(row.m) ? Math.round(row.m * 1000) : null,
         });
       }
     }
@@ -614,6 +636,7 @@ export async function syncLyricsWithAudio({
       if (!hit) return { ...cue, words: null, beats: null, _missing: true };
       const s = Math.max(0, Math.min(maxMs - 400, hit.s));
       const e = Math.max(s + 400, Math.min(maxMs, hit.e));
+      const hasMid = hit.m !== null && hit.m > s + 120 && hit.m < e - 120;
       return {
         ...cue,
         startMs: s,
@@ -621,7 +644,14 @@ export async function syncLyricsWithAudio({
         vocalStartMs: s,
         vocalEndMs: e,
         words: null,
-        beats: null,
+        beats: hasMid
+          ? [
+              { timeMs: s, progress: 0 },
+              { timeMs: hit.m, progress: 0.5 },
+              { timeMs: e, progress: 1 },
+            ]
+          : null,
+        ...(hasMid ? { beatsOrigin: 'syllable' } : {}),
       };
     });
 
@@ -652,8 +682,9 @@ export async function syncLyricsWithAudio({
       }
     }
 
+    const refined = await refineCuesWithAudioCadence(out, audioPath).catch(() => ({ cues: out }));
     return {
-      cues: out,
+      cues: refined.cues,
       sourceLanguage: parsed.language || 'auto',
       timingSource: 'ai-line',
       confidence: Number((timingByIdx.size / cues.length).toFixed(3)),
@@ -802,6 +833,55 @@ export async function transcribeYouTubeAudio({
       ) {
         continue;
       }
+
+      // Split oversized merged multi-phrase cues (>11s and >=14 words, e.g. 54s merged chorus blocks!)
+      const origWords = orig.split(/\s+/).filter(Boolean);
+      const durMs = endMs - startMs;
+      if (durMs > 11000 && origWords.length >= 14) {
+        const clauses = orig
+          .split(/(?<=[.!?,،;؛])\s+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const chunks = [];
+        let cur = '';
+        for (const cl of clauses.length >= 2 ? clauses : origWords) {
+          const candidate = cur ? `${cur} ${cl}` : cl;
+          if (cur && candidate.split(/\s+/).length > 10) {
+            chunks.push(cur);
+            cur = cl;
+          } else {
+            cur = candidate;
+          }
+        }
+        if (cur) chunks.push(cur);
+
+        const totalLen = chunks.reduce((s, c) => s + Math.max(4, c.length), 0) || 1;
+        let cursor = startMs;
+        for (let ci = 0; ci < chunks.length; ci++) {
+          const ch = chunks[ci];
+          const share = Math.max(400, Math.round((Math.max(4, ch.length) / totalLen) * durMs));
+          const cStart = cursor;
+          const cEnd = ci === chunks.length - 1 ? endMs : Math.min(endMs, cStart + share);
+          cursor = cEnd;
+          const id = allCues.length;
+          allCues.push({
+            id,
+            text: ch,
+            section: '',
+            sectionShort: '',
+            sectionNote: '',
+            intensity: 'normal',
+            startMs: cStart,
+            endMs: Math.max(cStart + 350, cEnd),
+            vocalStartMs: cStart,
+            vocalEndMs: Math.max(cStart + 350, cEnd),
+            beats: null,
+            words: null,
+          });
+        }
+        continue;
+      }
+
       const id = allCues.length;
       allCues.push({
         id,
@@ -823,6 +903,14 @@ export async function transcribeYouTubeAudio({
       if (row.phonetic && String(row.phonetic).trim()) {
         phoneticMap[id] = String(row.phonetic).trim();
       }
+    }
+  }
+
+  // Clamp any overlapping lines cleanly
+  for (let i = 0; i < allCues.length - 1; i++) {
+    if (allCues[i].endMs > allCues[i + 1].startMs && allCues[i + 1].startMs > allCues[i].startMs + 220) {
+      allCues[i].endMs = allCues[i + 1].startMs;
+      allCues[i].vocalEndMs = allCues[i].endMs;
     }
   }
 

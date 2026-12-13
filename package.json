@@ -1,6 +1,6 @@
 {
   "name": "lyricstageusers",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "description": "Mood-adaptive karaoke & lyric studio for Suno AI links, YouTube videos, and local audio with real-time vocal remover, 5-band EQ, English translation, phonetic sing-along subtitles, HD lyric posters, and AI song insights.",
   "main": "desktop/main.cjs",
   "type": "module",

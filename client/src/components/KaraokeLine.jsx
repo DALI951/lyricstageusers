@@ -12,6 +12,9 @@ export default function KaraokeLine({
   text,
   isOriginal = true,
   langCode = '',
+  nextCueStartMs = null,
+  songPace = null,
+  audioCadence = null,
   status = 'upcoming', // 'past' | 'active' | 'upcoming'
   nowMs = 0,
   lyricMotion = 'silk',
@@ -19,8 +22,13 @@ export default function KaraokeLine({
 }) {
   const rtl = useMemo(() => hasRtlCharacters(text), [text]);
   const schedule = useMemo(
-    () => buildWordSchedule(cue, text, isOriginal, langCode),
-    [cue, text, isOriginal, langCode]
+    () =>
+      buildWordSchedule(cue, text, isOriginal, langCode, {
+        nextCueStartMs,
+        songPace,
+        audioCadence,
+      }),
+    [cue, text, isOriginal, langCode, nextCueStartMs, songPace, audioCadence]
   );
 
   // Fast path for non-active lines (keeps even huge songs pinned at 60fps!)

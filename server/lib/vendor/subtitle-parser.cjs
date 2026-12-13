@@ -623,10 +623,27 @@
         const total = e.totalChars || 1;
         for (let k = 0; k < e.inlineOffsets.length; k++) {
           const off = e.inlineOffsets[k];
-          const nextTime =
-            k + 1 < e.inlineOffsets.length
-              ? Math.min(endMs, e.startMs + e.inlineOffsets[k + 1].tOffsetMs)
-              : endMs;
+          const curTime = e.startMs + off.tOffsetMs;
+          let nextTime;
+          if (k + 1 < e.inlineOffsets.length) {
+            nextTime = Math.min(endMs, e.startMs + e.inlineOffsets[k + 1].tOffsetMs);
+          } else {
+            // Final word in inline-offset caption: cap rolling-window tail stretch (often 2-3s of padding!)
+            const rawRemaining = Math.max(120, endMs - curTime);
+            const prevBeat = rawBeats[rawBeats.length - 1];
+            if (e.inlineOffsets.length >= 2 && prevBeat.progress >= 0.15) {
+              const sungSpanMs = Math.max(120, curTime - e.startMs);
+              const remainingProg = Math.max(0.06, 1 - prevBeat.progress);
+              const estLastMs = (sungSpanMs / prevBeat.progress) * remainingProg;
+              const cappedDur = Math.min(
+                rawRemaining,
+                Math.max(360, Math.round(estLastMs * 1.45))
+              );
+              nextTime = Math.min(endMs, curTime + cappedDur);
+            } else {
+              nextTime = endMs;
+            }
+          }
           const progress = Math.min(1, (off.charStart + off.charLen) / total);
           const prev = rawBeats[rawBeats.length - 1];
           if (progress > prev.progress + 0.001) {
@@ -639,7 +656,8 @@
         if (rawBeats.length >= 2) {
           const last = rawBeats[rawBeats.length - 1];
           if (last.progress < 0.999) {
-            rawBeats.push({ timeMs: Math.max(last.timeMs + 20, endMs), progress: 1 });
+            const extraEnd = Math.min(endMs, last.timeMs + 420);
+            rawBeats.push({ timeMs: Math.max(last.timeMs + 20, extraEnd), progress: 1 });
           }
           vocalStartMs = rawBeats[0].timeMs;
           vocalEndMs = rawBeats[rawBeats.length - 1].timeMs;
@@ -671,12 +689,22 @@
       });
     }
 
-    // Clamp tiny rounding overlaps (<= 120ms) between sequential lines and strip internal canonKey
+    // Clamp overlapping sequential lines (including 2-line rolling YouTube ASR captions!)
+    // so lyrics never run at half speed waiting for an overlapped endMs past the next line's start!
     for (let i = 0; i < cues.length; i++) {
       if (i < cues.length - 1) {
-        const overlap = cues[i].endMs - cues[i + 1].startMs;
-        if (overlap > 0 && overlap <= 120) {
-          cues[i].endMs = cues[i + 1].startMs;
+        const nextStart = cues[i + 1].startMs;
+        const overlap = cues[i].endMs - nextStart;
+        if (overlap > 0 && nextStart > cues[i].startMs + 200) {
+          cues[i].endMs = nextStart;
+          if (cues[i].vocalEndMs > nextStart) {
+            cues[i].vocalEndMs = Math.max(cues[i].vocalStartMs + 120, nextStart);
+          }
+          if (Array.isArray(cues[i].beats) && cues[i].beats.length >= 2) {
+            cues[i].beats = cues[i].beats
+              .map((b) => ({ timeMs: Math.min(nextStart, b.timeMs), progress: b.progress }))
+              .filter((b, bi, arr) => bi === 0 || b.timeMs > arr[bi - 1].timeMs || bi === arr.length - 1);
+          }
         }
       }
       delete cues[i].canonKey;
@@ -726,7 +754,9 @@
     const deduped = deduplicateShadowStacks(rawEntries);
     const detectedPalette = isRollingAsr ? null : detectPalette(deduped);
     const cues = collapseKaraokeSteps(deduped, detectedPalette, isRollingAsr);
-    const hasKaraokeBeats = cues.some((c) => Array.isArray(c.beats) && c.beats.length >= 2);
+    const beatsCount = cues.filter((c) => Array.isArray(c.beats) && c.beats.length >= 2).length;
+    const hasKaraokeBeats =
+      cues.length > 0 && beatsCount >= Math.max(2, Math.ceil(cues.length * 0.3));
     const palette = hasKaraokeBeats && !isRollingAsr ? detectedPalette : null;
 
     return { cues, palette, hasKaraokeBeats };

@@ -84,6 +84,7 @@ class LyricCue {
   final int vocalStartMs;
   final int vocalEndMs;
   final List<BeatPoint>? beats;
+  final String beatsOrigin;
 
   const LyricCue({
     required this.id,
@@ -96,6 +97,7 @@ class LyricCue {
     this.vocalStartMs = -1,
     this.vocalEndMs = -1,
     this.beats,
+    this.beatsOrigin = '',
   });
 
   factory LyricCue.fromJson(Map<String, dynamic> j, [int fallbackId = 0]) {
@@ -126,6 +128,7 @@ class LyricCue {
       vocalStartMs: ((j['vocalStartMs'] as num?) ?? -1).round(),
       vocalEndMs: ((j['vocalEndMs'] as num?) ?? -1).round(),
       beats: parsedBeats,
+      beatsOrigin: (j['beatsOrigin'] ?? '').toString(),
     );
   }
 
@@ -140,6 +143,7 @@ class LyricCue {
         'vocalEndMs': vocalEndMs > startMs ? vocalEndMs : endMs,
         if (beats != null && beats!.isNotEmpty)
           'beats': beats!.map((b) => b.toJson()).toList(),
+        if (beatsOrigin.isNotEmpty) 'beatsOrigin': beatsOrigin,
         if (words != null && words!.isNotEmpty)
           'words': words!.map((w) => w.toJson()).toList(),
       };

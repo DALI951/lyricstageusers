@@ -15,7 +15,7 @@ import MoodStageCanvas from './MoodStageCanvas.jsx';
 import KaraokeLine from './KaraokeLine.jsx';
 import { AudioReactiveEngine } from '../lib/audio-engine.js';
 import { api } from '../lib/api.js';
-import { findActiveCueIndex, resolveTrackText } from '../lib/karaoke.js';
+import { computeSongPace, findActiveCueIndex, resolveTrackText } from '../lib/karaoke.js';
 
 const DEFAULT_MOOD = {
   id: 'midnight-velvet',
@@ -228,6 +228,7 @@ export default function TvCastStage() {
       : song?.syncOffsetMs || 0;
   const nowMs = Math.max(0, nowSec * 1000 - syncOffsetMs);
   const cues = song?.cues || [];
+  const songPace = useMemo(() => computeSongPace(cues, song?.bpm), [cues, song?.bpm]);
   const { activeIdx, nextIdx } = useMemo(() => findActiveCueIndex(cues, nowMs), [cues, nowMs]);
 
   const activeCue = activeIdx >= 0 ? cues[activeIdx] : null;
@@ -346,6 +347,8 @@ export default function TvCastStage() {
                     cue={activeCue}
                     text={resolveTrackText(song, activeCue, activePrimaryTrack)}
                     isOriginal={activePrimaryTrack === 'original'}
+                    nextCueStartMs={activeIdx >= 0 && activeIdx + 1 < cues.length ? cues[activeIdx + 1].startMs : null}
+                    songPace={songPace}
                     status="active"
                     nowMs={nowMs}
                     lyricMotion={lyricMotion}

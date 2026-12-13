@@ -88,11 +88,13 @@ class GeminiClient {
     final hasLines = rawLyrics.trim().isNotEmpty;
     final prompt = hasLines
         ? '''Listen carefully to the song "$title" and align EVERY sung lyric line below to its exact timestamp in milliseconds from the audio.
-Return ONLY valid JSON: {"lines":[{"startMs":1200,"endMs":4500,"text":"exact line"}]}
+Include "midMs" (the exact millisecond where the singer is halfway through the line) whenever the line has a speed change, held note, or breath pause.
+Return ONLY valid JSON: {"lines":[{"startMs":1200,"midMs":2700,"endMs":4500,"text":"exact line"}]}
 Lyrics:
 $rawLyrics'''
-        : '''Listen carefully to the song "$title" and transcribe ALL sung vocals with exact timestamps in milliseconds. Do not skip verses.
-Return ONLY valid JSON: {"lines":[{"startMs":1200,"endMs":4500,"text":"sung line"}]}''';
+        : '''Listen carefully to the song "$title" and transcribe ALL sung vocals with exact timestamps in milliseconds. Do not skip verses, and keep each line concise (one sung phrase, <= 10 seconds).
+Include "midMs" (when the singer is halfway through the line) when a line speeds up, slows down, or pauses mid-phrase.
+Return ONLY valid JSON: {"lines":[{"startMs":1200,"midMs":2700,"endMs":4500,"text":"sung line"}]}''';
 
     final res = await http
         .post(
@@ -127,31 +129,45 @@ Return ONLY valid JSON: {"lines":[{"startMs":1200,"endMs":4500,"text":"sung line
     }
     final parsed = jsonDecode(_extractJson(txt)) as Map<String, dynamic>;
     final lines = (parsed['lines'] as List?) ?? const [];
-    final cues = <LyricCue>[];
+    final rawEntries = <({int startMs, int endMs, int? midMs, String text})>[];
     for (var i = 0; i < lines.length; i++) {
       final item = lines[i];
       if (item is! Map) continue;
       final t = (item['text'] ?? '').toString().trim();
       if (t.isEmpty) continue;
       final s = ((item['startMs'] as num?) ?? 0).round().clamp(0, 3600000);
-      final e = ((item['endMs'] as num?) ?? (s + 2800)).round();
+      final eRaw = ((item['endMs'] as num?) ?? (s + 2800)).round();
+      final e = eRaw > s + 300 ? eRaw : s + 2400;
+      final mRaw = item['midMs'] is num ? (item['midMs'] as num).round() : null;
+      final m = (mRaw != null && mRaw > s + 120 && mRaw < e - 120) ? mRaw : null;
+      rawEntries.add((startMs: s, endMs: e, midMs: m, text: t));
+    }
+    rawEntries.sort((a, b) => a.startMs.compareTo(b.startMs));
+    final cues = <LyricCue>[];
+    for (var i = 0; i < rawEntries.length; i++) {
+      final cur = rawEntries[i];
+      final nextStart = i + 1 < rawEntries.length ? rawEntries[i + 1].startMs : null;
+      final clampedEnd = (nextStart != null && nextStart > cur.startMs + 160 && cur.endMs > nextStart)
+          ? nextStart
+          : cur.endMs;
+      List<BeatPoint>? beats;
+      if (cur.midMs != null && cur.midMs! > cur.startMs + 120 && cur.midMs! < clampedEnd - 120) {
+        beats = [
+          BeatPoint(timeMs: cur.startMs, progress: 0.0),
+          BeatPoint(timeMs: cur.midMs!, progress: 0.5),
+          BeatPoint(timeMs: clampedEnd, progress: 1.0),
+        ];
+      }
       cues.add(LyricCue(
-        id: cues.length,
-        text: t,
-        startMs: s,
-        endMs: e > s + 300 ? e : s + 2400,
+        id: i,
+        text: cur.text,
+        startMs: cur.startMs,
+        endMs: clampedEnd,
+        beats: beats,
+        beatsOrigin: beats != null ? 'syllable' : '',
       ));
     }
-    cues.sort((a, b) => a.startMs.compareTo(b.startMs));
-    return [
-      for (var i = 0; i < cues.length; i++)
-        LyricCue(
-          id: i,
-          text: cues[i].text,
-          startMs: cues[i].startMs,
-          endMs: cues[i].endMs,
-        ),
-    ];
+    return cues;
   }
 
   static Future<Map<String, String>> transformTrack({

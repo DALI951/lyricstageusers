@@ -1927,11 +1927,11 @@ kbd {
   display: block;
 }
 
-/* LTR Words: Smooth gradient fill sweep on active word! */
+/* LTR Words: Smooth gradient fill sweep on active word (zero color-lag for fast lyrics!) */
 .k-word-ltr {
   display: inline;
   color: var(--unlit);
-  transition: color 0.12s ease, text-shadow 0.14s ease, filter 0.14s ease;
+  transition: text-shadow 0.08s ease;
 }
 
 .k-word-ltr[data-state="active"] {

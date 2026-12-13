@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  Captions,
   Download,
   FileUp,
   Film,
@@ -74,6 +75,7 @@ export default function PlayerDock({
   onResetOffset,
   onStartTapSync,
   onRunAiSync,
+  onRefetchYtCaptions = null,
   onAttachAudio,
   onImportSubtitles,
   onOpenEdit,
@@ -474,7 +476,7 @@ export default function PlayerDock({
                     disabled={Boolean(busyAction)}
                     onClick={() => {
                       setSyncMenuOpen(false);
-                      onRunAiSync();
+                      onRunAiSync({ forceAi: Boolean(song.audioFile) });
                     }}
                   >
                     <Wand2 size={15} />
@@ -482,12 +484,27 @@ export default function PlayerDock({
                       {busyAction === 'sync'
                         ? song.source === 'youtube' && !song.audioFile
                           ? 'Fetching subtitles…'
-                          : 'Syncing with Gemini…'
+                          : 'Word-Syncing Vocals (AI)…'
                         : song.source === 'youtube' && !song.audioFile
                           ? 'Re-Sync YouTube Subtitles'
-                          : 'AI Re-Sync Vocals'}
+                          : 'AI Word-Sync to Audio'}
                     </span>
                   </button>
+
+                  {song.source === 'youtube' && song.audioFile && onRefetchYtCaptions && (
+                    <button
+                      type="button"
+                      className="pop-action-item"
+                      disabled={Boolean(busyAction)}
+                      onClick={() => {
+                        setSyncMenuOpen(false);
+                        onRefetchYtCaptions();
+                      }}
+                    >
+                      <Captions size={15} />
+                      <span>Re-fetch YouTube Captions</span>
+                    </button>
+                  )}
 
                   <button
                     type="button"

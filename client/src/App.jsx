@@ -24,6 +24,7 @@ import {
   FileText,
 } from 'lucide-react';
 import { api } from './lib/api.js';
+import { analyzeAudioUrlCadence, buildSongCadenceMap } from './lib/audio-cadence.js';
 import { AudioReactiveEngine, EQ_PRESETS } from './lib/audio-engine.js';
 import { buildEffectiveMood, extractCoverColors } from './lib/color-extract.js';
 import { findActiveCueIndex, isTrackCached, resolveTrackText } from './lib/karaoke.js';
@@ -235,7 +236,9 @@ export default function App() {
   const reactiveRef = useRef(null);
   const metricsRef = useRef({ bass: 0.08, mid: 0.08, energy: 0.08, bins: new Float32Array(32) });
   const ytClockRef = useRef({ lastPollPerf: 0, lastYtTime: 0 });
+  const audioClockRef = useRef({ lastAudioSec: -1, anchorPerf: 0, songId: '' });
   const bpmClockRef = useRef({ lastPerf: 0, sec: 0 });
+  const [audioCadenceMap, setAudioCadenceMap] = useState(null);
   const pipWindowRef = useRef(null);
   const toastTimerRef = useRef(null);
   const offsetTimerRef = useRef(null);
@@ -876,6 +879,26 @@ export default function App() {
     }
   }, [deckSong, deckSong?.id, hasPlayingHtmlAudio, isPlayingBpmOnly, showToast]);
 
+  // Automatically compute real-audio vocal cadence curves in background (~100ms, 100% offline)
+  // so line-only tracks adapt speed to real vocal phrasing, fast bursts & trailing silence!
+  useEffect(() => {
+    const s = activeSong;
+    if (!s?.id || !s.audioUrl || !Array.isArray(s.cues) || s.cues.length === 0) {
+      setAudioCadenceMap(null);
+      return undefined;
+    }
+    let cancelled = false;
+    analyzeAudioUrlCadence(s.audioUrl, `${s.id}:${s.audioFile || ''}`)
+      .then((env) => {
+        if (cancelled || !env) return;
+        setAudioCadenceMap(buildSongCadenceMap(env, s.cues, s.bpm));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSong?.id, activeSong?.audioUrl, activeSong?.audioFile, activeSong?.cues, activeSong?.bpm]);
+
   // Compute lyric clock in ms for the playing deck (incorporating its live sync offset!)
   const deckNowMs = Math.max(0, currentSec * 1000 - (deckSong?.syncOffsetMs || 0));
 
@@ -894,9 +917,24 @@ export default function App() {
       let tSec = currentSec;
 
       if (hasPlayingHtmlAudio && audioRef.current) {
-        tSec = audioRef.current.currentTime || 0;
+        const rawSec = audioRef.current.currentTime || 0;
+        const effRate = Math.max(0.5, Math.min(2.0, playbackRate * Math.pow(2, pitchSemitones / 12)));
+        const clk = audioClockRef.current;
+        const curId = deckSong?.id || '';
+        if (!isPlaying || clk.songId !== curId || Math.abs(rawSec - clk.lastAudioSec) > 0.004) {
+          clk.lastAudioSec = rawSec;
+          clk.anchorPerf = perfNow;
+          clk.songId = curId;
+          tSec = rawSec;
+        } else {
+          // Smooth sub-frame 60fps clock interpolation between OS/Bluetooth audio.currentTime steps
+          const dt = Math.min(0.085, Math.max(0, (perfNow - clk.anchorPerf) / 1000));
+          tSec = rawSec + dt * effRate;
+        }
         if (isPlaying && loopA !== null && loopB !== null && loopB > loopA + 0.3 && tSec >= loopB) {
           audioRef.current.currentTime = loopA;
+          clk.lastAudioSec = loopA;
+          clk.anchorPerf = perfNow;
           if (guideVocalsRef.current && hasGuideVocalsActive) {
             try {
               guideVocalsRef.current.currentTime = loopA;
@@ -987,7 +1025,7 @@ export default function App() {
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [hasPlayingHtmlAudio, isPlayingYouTube, isPlayingBpmOnly, isPlaying, playbackRate, durationSec, deckSong?.bpm, deckSong?.durationSec, currentIntensity, loopA, loopB, crossfadeSec, hasGuideVocalsActive]);
+  }, [hasPlayingHtmlAudio, isPlayingYouTube, isPlayingBpmOnly, isPlaying, playbackRate, pitchSemitones, durationSec, deckSong?.id, deckSong?.bpm, deckSong?.durationSec, currentIntensity, loopA, loopB, crossfadeSec, hasGuideVocalsActive]);
 
   // Keep single persistent YouTube player aligned pixel-perfectly to .cinema-video-box
   // (or parked off-screen when browsing another track so audio keeps playing without iframe reload!)
@@ -1630,33 +1668,36 @@ export default function App() {
     setRepeatMode((m) => (m === 'off' ? 'all' : m === 'all' ? 'one' : 'off'));
   }, []);
 
-  // Subtitle-first (YouTube) & AI Vocal Sync
+  // Subtitle-first (YouTube) & True AI Word-Sync to Audio
   const runAiSync = useCallback(
-    async (targetSong = activeSong) => {
+    async (targetSong = activeSong, opts = {}) => {
       if (!targetSong) return;
-      const isYtTrack = targetSong.source === 'youtube' && Boolean(targetSong.youtubeId) && !targetSong.audioFile;
-      if (!isYtTrack && !settings?.hasApiKey) {
-        showToast('Add your Gemini API key in Settings to run AI vocal sync.', 'error');
+      const forceAi = Boolean(opts?.forceAi);
+      const isYtCaptionsFirst =
+        opts?.forceAi === false ||
+        (!forceAi && targetSong.source === 'youtube' && Boolean(targetSong.youtubeId) && (!targetSong.audioFile || !targetSong.cues?.length));
+      if (!isYtCaptionsFirst && !settings?.hasApiKey) {
+        showToast('Add your Gemini API key in Settings to run AI vocal word-sync.', 'error');
         setSettingsOpen(true);
         return;
       }
       setBusyAction('sync');
       showToast(
-        isYtTrack
+        isYtCaptionsFirst
           ? 'Checking YouTube subtitles first (AI scans only if none exist)…'
-          : 'Gemini is listening to the track for exact vocal timestamps…',
+          : 'Gemini is listening to the audio to lock every word to the singer’s exact speed…',
         'info',
         0
       );
       try {
-        const { song: updated, meta } = await api.syncSong(targetSong.id);
+        const { song: updated, meta } = await api.syncSong(targetSong.id, forceAi ? { forceAi: true } : {});
         applyUpdatedSong(updated);
         await refreshLibrary();
         const label = meta?.fromYouTubeCaptions
-          ? `Loaded ${meta.cueCount || updated.cues?.length || 0} exact YouTube subtitle lines (no AI needed)!`
+          ? `Loaded ${meta.cueCount || updated.cues?.length || 0} YouTube subtitle lines (no AI needed)!`
           : meta?.timingSource === 'ai-word'
             ? `Word-synced (${Math.round((meta.confidence || 0) * 100)}% match via ${meta.modelUsed})!`
-            : `Lyrics synced via ${meta?.modelUsed || 'Gemini'}!`;
+            : `Audio-synced via ${meta?.modelUsed || 'Gemini'} + vocal cadence!`;
         showToast(label, 'good', 4200);
       } catch (err) {
         if (err?.code === 'NO_KEY') setSettingsOpen(true);
@@ -2951,6 +2992,7 @@ export default function App() {
               isPlaying={isViewingPlaying ? isPlaying : false}
               isViewingPlaying={isViewingPlaying}
               hasAudio={hasViewedHtmlAudio}
+              audioCadenceMap={audioCadenceMap}
               metricsRef={metricsRef}
               videoSlotRef={videoSlotRef}
               ytOverlayHost={isPlayingYouTube && isViewingPlaying ? ytOverlayHost : null}
@@ -3106,7 +3148,8 @@ export default function App() {
         onAdjustOffset={adjustOffset}
         onResetOffset={resetOffset}
         onStartTapSync={startTapSync}
-        onRunAiSync={() => runAiSync(deckSong)}
+        onRunAiSync={(opts) => runAiSync(deckSong, opts)}
+        onRefetchYtCaptions={() => runAiSync(deckSong, { forceAi: false })}
         onAttachAudio={() => {
           if (deckSong && activeSong?.id !== deckSong.id) setActiveSong(deckSong);
           openQuickAudioPicker();

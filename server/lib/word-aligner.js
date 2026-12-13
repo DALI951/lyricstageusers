@@ -104,20 +104,146 @@ export function parseDurationOffsetMs(offsetStr) {
   return Math.round(parseFloat(m[1]) * 1000);
 }
 
+function rebuildCueBeatsFromWords(words) {
+  if (!Array.isArray(words) || words.length === 0) return null;
+  const totalW = words.reduce((s, w) => s + wordWeight(w.text), 0) || 1;
+  let cumW = 0;
+  const beats = [];
+  for (const w of words) {
+    const pStart = cumW / totalW;
+    cumW += wordWeight(w.text);
+    const pEnd = cumW / totalW;
+    if (beats.length === 0 || w.startMs > beats[beats.length - 1].timeMs) {
+      beats.push({ timeMs: w.startMs, progress: Number(pStart.toFixed(4)) });
+    }
+    beats.push({ timeMs: Math.max(w.startMs + 45, w.endMs), progress: Number(pEnd.toFixed(4)) });
+  }
+  return beats.length >= 2 ? beats : null;
+}
+
 /**
- * Aligns structured cues against `transcriptWords: [{ text, startMs, endMs }]`.
- * Returns `{ cues, confidence, matchedCount, totalCount }`.
+ * Repairs stubbed 100ms word durations (preserving real word start onsets!) and
+ * scores whether the STT word timestamps are physically plausible or burst-collapsed
+ * (e.g. `gemini-3.5-transcribe` dumping 9 words into 900ms at 35+ chars/sec on reverb vocals).
  */
-export function alignCuesToTranscriptWords(cues, transcriptWords, durationSec = 0) {
-  if (!Array.isArray(cues) || cues.length === 0) {
-    return { cues: [], confidence: 0, matchedCount: 0, totalCount: 0 };
+export function repairAndScoreWordTimings(alignedCues, durationSec = 0) {
+  if (!Array.isArray(alignedCues) || alignedCues.length === 0) {
+    return { cues: [], timingQuality: 'empty', medianCps: 0, burstCueRatio: 0, hugeJumpCount: 0 };
   }
 
+  const maxAudioMs = durationSec > 0 ? Math.round(durationSec * 1000) : 600000;
+  const cpsList = [];
+  let multiWordCues = 0;
+  let burstCues = 0;
+  let hugeJumpCount = 0;
+
+  const repaired = alignedCues.map((cue, cIdx) => {
+    const words = Array.isArray(cue.words) ? cue.words.map((w) => ({ ...w })) : [];
+    if (words.length === 0) return cue;
+
+    const nextCueStart = cIdx + 1 < alignedCues.length ? alignedCues[cIdx + 1]?.startMs : null;
+    const hardEnd =
+      typeof nextCueStart === 'number' && nextCueStart > words[0].startMs + 200
+        ? nextCueStart - 30
+        : maxAudioMs;
+
+    // Measure raw STT timing quality BEFORE stub-repair so burst-collapsed transcripts are caught!
+    const rawSpan = Math.max(1, words[words.length - 1].endMs - words[0].startMs);
+    let rawChars = 0;
+    let rawShort = 0;
+    let maxGap = 0;
+    for (let k = 0; k < words.length; k++) {
+      rawChars += Math.max(1, normalizeWordToken(words[k].text).length);
+      if (words[k].endMs - words[k].startMs <= 125) rawShort++;
+      if (k + 1 < words.length) {
+        const g = words[k + 1].startMs - words[k].endMs;
+        if (g > maxGap) maxGap = g;
+      }
+    }
+    const rawCps = rawChars / (rawSpan / 1000);
+    if (words.length >= 3) {
+      multiWordCues++;
+      cpsList.push(rawCps);
+      if (rawCps > 22 && rawShort / words.length >= 0.5) burstCues++;
+      if (maxGap > 4200 && words.length >= 4 && rawSpan > 5500) hugeJumpCount++;
+    }
+
+    // Repair clipped 100ms word END stubs when the singer actually holds the word before the next onset
+    for (let k = 0; k < words.length; k++) {
+      const w = words[k];
+      const dur = w.endMs - w.startMs;
+      const chars = Math.max(1, normalizeWordToken(w.text).length);
+      const natHold = Math.min(1150, Math.max(200, Math.round((1.5 + chars) * 58)));
+      const hasPause = /[,،;؛:.!?؟…—–]+["'”’)\]]*$/.test(String(w.text || ''));
+      if (k + 1 < words.length) {
+        const nxt = words[k + 1].startMs;
+        if (dur <= 145 && nxt - w.startMs > 180) {
+          const gap = hasPause ? 110 : 35;
+          const targetEnd = Math.min(nxt - gap, w.startMs + natHold);
+          if (targetEnd > w.endMs) w.endMs = Math.max(w.startMs + 60, Math.min(nxt, targetEnd));
+        } else if (w.endMs > nxt && nxt > w.startMs + 45) {
+          w.endMs = nxt;
+        }
+      } else if (dur <= 160 && hardEnd - w.startMs > 220) {
+        const targetEnd = Math.min(hardEnd, w.startMs + Math.min(900, natHold));
+        if (targetEnd > w.endMs) w.endMs = targetEnd;
+      }
+    }
+
+    const lineStart = words[0].startMs;
+    const vocalEnd = Math.max(lineStart + 350, words[words.length - 1].endMs);
+    const endMs =
+      typeof nextCueStart === 'number' && nextCueStart > lineStart + 200
+        ? Math.min(Math.max(vocalEnd, nextCueStart - 40), vocalEnd + 280)
+        : Math.min(maxAudioMs, vocalEnd + 450);
+
+    return {
+      ...cue,
+      startMs: lineStart,
+      endMs,
+      vocalStartMs: lineStart,
+      vocalEndMs: vocalEnd,
+      words,
+      beats: rebuildCueBeatsFromWords(words),
+      beatsOrigin: 'syllable',
+    };
+  });
+
+  cpsList.sort((a, b) => a - b);
+  const medianCps = cpsList.length ? Number(cpsList[Math.floor(cpsList.length * 0.5)].toFixed(1)) : 0;
+  const burstCueRatio = multiWordCues > 0 ? Number((burstCues / multiWordCues).toFixed(3)) : 0;
+  const isCollapsed =
+    multiWordCues >= 3 &&
+    (burstCueRatio >= 0.35 || medianCps > 24 || (multiWordCues >= 6 && hugeJumpCount / multiWordCues > 0.25));
+
+  return {
+    cues: repaired,
+    timingQuality: isCollapsed ? 'collapsed' : 'good',
+    medianCps,
+    burstCueRatio,
+    hugeJumpCount,
+  };
+}
+
+/**
+ * Aligns structured cues against `transcriptWords: [{ text, startMs, endMs }]`.
+ * Optional `options.trustGuideWindows`: softly biases matches toward existing human-timed
+ * line boundaries (`yt-cc` / `lrclib`) so repeated choruses never jump to the wrong chorus!
+ * Returns `{ cues, confidence, matchedCount, totalCount, timingQuality, medianCps, burstCueRatio }`.
+ */
+export function alignCuesToTranscriptWords(cues, transcriptWords, durationSec = 0, options = {}) {
+  if (!Array.isArray(cues) || cues.length === 0) {
+    return { cues: [], confidence: 0, matchedCount: 0, totalCount: 0, timingQuality: 'empty', medianCps: 0, burstCueRatio: 0 };
+  }
+
+  const trustGuideWindows = Boolean(options?.trustGuideWindows);
   const refWords = [];
   const cueTokenRanges = [];
   for (let cIdx = 0; cIdx < cues.length; cIdx++) {
     const tokens = tokenizeDisplayWords(cues[cIdx].text);
     const startRef = refWords.length;
+    const gStart = Number(cues[cIdx].startMs) || 0;
+    const gEnd = Math.max(gStart + 300, Number(cues[cIdx].endMs) || gStart + 2500);
     tokens.forEach((tok, wIdx) => {
       refWords.push({
         cueIdx: cIdx,
@@ -125,6 +251,8 @@ export function alignCuesToTranscriptWords(cues, transcriptWords, durationSec = 
         display: tok,
         norm: normalizeWordToken(tok),
         weight: wordWeight(tok),
+        guideStartMs: gStart,
+        guideEndMs: gEnd,
       });
     });
     cueTokenRanges.push({ startRef, endRef: refWords.length });
@@ -143,7 +271,7 @@ export function alignCuesToTranscriptWords(cues, transcriptWords, durationSec = 
   const N = hypWords.length;
 
   if (M === 0 || N === 0) {
-    return { cues, confidence: 0, matchedCount: 0, totalCount: M };
+    return { cues, confidence: 0, matchedCount: 0, totalCount: M, timingQuality: 'empty', medianCps: 0, burstCueRatio: 0 };
   }
 
   // Global Needleman-Wunsch DP table (flat Float32Array + Uint8Array traceback for speed!)
@@ -163,12 +291,24 @@ export function alignCuesToTranscriptWords(cues, transcriptWords, durationSec = 
   }
 
   for (let i = 1; i <= M; i++) {
-    const rn = refWords[i - 1].norm;
+    const rw = refWords[i - 1];
+    const rn = rw.norm;
     const rowOff = i * cols;
     const prevOff = (i - 1) * cols;
     for (let j = 1; j <= N; j++) {
-      const sim = wordSimilarity(rn, hypWords[j - 1].norm);
-      const matchScore = sim >= 0.99 ? 3.2 : sim >= 0.72 ? 2.2 * sim : sim >= 0.5 ? 0.45 : -2.2;
+      const hw = hypWords[j - 1];
+      const sim = wordSimilarity(rn, hw.norm);
+      let matchScore = sim >= 0.99 ? 3.2 : sim >= 0.72 ? 2.2 * sim : sim >= 0.5 ? 0.45 : -2.2;
+      if (trustGuideWindows && sim >= 0.55) {
+        const dist =
+          hw.startMs < rw.guideStartMs
+            ? rw.guideStartMs - hw.startMs
+            : hw.startMs > rw.guideEndMs
+              ? hw.startMs - rw.guideEndMs
+              : 0;
+        if (dist <= 3500) matchScore += 0.7;
+        else if (dist > 14000) matchScore -= 0.85;
+      }
 
       const diag = dp[prevOff + j - 1] + matchScore;
       const up = dp[prevOff + j] + GAP_REF;
@@ -382,11 +522,16 @@ export function alignCuesToTranscriptWords(cues, transcriptWords, durationSec = 
     }
   }
 
+  const scored = repairAndScoreWordTimings(alignedCues, durationSec);
+
   return {
-    cues: alignedCues,
+    cues: scored.cues,
     confidence,
     matchedCount,
     totalCount: M,
+    timingQuality: scored.timingQuality,
+    medianCps: scored.medianCps,
+    burstCueRatio: scored.burstCueRatio,
   };
 }
 

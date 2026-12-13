@@ -13,7 +13,7 @@ declare(strict_types=1);
  * Drive tokens, GitHub PATs, or raw passwords.
  */
 
-const LSU_DIRECTORY_VERSION = '1.1.2';
+const LSU_DIRECTORY_VERSION = '1.1.3';
 const LSU_MAX_VAULT_BYTES = 65536; // 64 KB max (links & settings only — never media)
 const LSU_SESSION_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days sliding
 const LSU_RATE_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
