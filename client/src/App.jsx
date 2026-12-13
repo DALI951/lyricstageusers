@@ -608,6 +608,21 @@ export default function App() {
       }
     });
 
+    es.addEventListener('update_progress', (ev) => {
+      try {
+        const data = JSON.parse(ev.data || '{}');
+        setUpdateInfo((prev) => ({
+          ...(prev || {}),
+          ok: true,
+          hasUpdate: data.status === 'ready' || data.status === 'downloading' || data.status === 'waiting_network' ? true : prev?.hasUpdate,
+          latestTag: data.tag || prev?.latestTag || '',
+          downloadState: data,
+        }));
+      } catch {
+        // ignore
+      }
+    });
+
     es.addEventListener('command', (ev) => {
       try {
         const data = JSON.parse(ev.data || '{}');
@@ -972,7 +987,7 @@ export default function App() {
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [hasPlayingHtmlAudio, isPlayingYouTube, isPlayingBpmOnly, isPlaying, playbackRate, durationSec, deckSong?.bpm, deckSong?.durationSec, currentIntensity, loopA, loopB]);
+  }, [hasPlayingHtmlAudio, isPlayingYouTube, isPlayingBpmOnly, isPlaying, playbackRate, durationSec, deckSong?.bpm, deckSong?.durationSec, currentIntensity, loopA, loopB, crossfadeSec, hasGuideVocalsActive]);
 
   // Keep single persistent YouTube player aligned pixel-perfectly to .cinema-video-box
   // (or parked off-screen when browsing another track so audio keeps playing without iframe reload!)
@@ -1428,41 +1443,29 @@ export default function App() {
       }
       return;
     }
-    if (queueIds.length > 0 || repeatMode === 'all' || shuffle || (deckSongListIdx >= 0 && deckSongListIdx < songs.length - 1)) {
+    if (queueIds.length > 0 || repeatMode === 'all' || shuffle || (deckSongListIdx >= 0 && deckSongListIdx < playbackList.length - 1)) {
       handleNextSong(true);
     } else {
       setIsPlaying(false);
     }
-  }, [repeatMode, seekToSec, hasPlayingHtmlAudio, isPlayingYouTube, queueIds.length, shuffle, deckSongListIdx, songs.length, handleNextSong]);
+  }, [repeatMode, seekToSec, hasPlayingHtmlAudio, isPlayingYouTube, queueIds.length, shuffle, deckSongListIdx, playbackList.length, handleNextSong]);
 
-  // OS Media Session API (hardware media keys + Windows flyout album art for playing deck!)
+  // Keep Windows media flyout progress bar in sync (throttled safely)
   useEffect(() => {
-    if (!('mediaSession' in navigator) || !deckSong) return;
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator) || !deckSong) return;
+    if (typeof navigator.mediaSession.setPositionState !== 'function') return;
+    const dur = durationSec || deckSong.durationSec || 0;
+    if (!Number.isFinite(dur) || dur <= 0) return;
     try {
-      navigator.mediaSession.metadata = new MediaMetadata({
-        title: deckSong.title || 'LyricStage',
-        artist: deckSong.artist || 'LyricStage Karaoke',
-        album: deckSong.mood?.label || effectiveMood?.label || 'LyricStage',
-        artwork: deckSong.coverUrl
-          ? [{ src: new URL(deckSong.coverUrl, window.location.origin).href, sizes: '512x512' }]
-          : [],
+      navigator.mediaSession.setPositionState({
+        duration: dur,
+        playbackRate: Math.max(0.25, Math.min(4, playbackRate || 1)),
+        position: Math.max(0, Math.min(dur, currentSec || 0)),
       });
-      navigator.mediaSession.setActionHandler('play', togglePlay);
-      navigator.mediaSession.setActionHandler('pause', togglePlay);
-      navigator.mediaSession.setActionHandler('previoustrack', handlePrevSong);
-      navigator.mediaSession.setActionHandler('nexttrack', () => handleNextSong(true));
-      navigator.mediaSession.setActionHandler('seekbackward', () => skipSec(-5));
-      navigator.mediaSession.setActionHandler('seekforward', () => skipSec(5));
     } catch {
-      // ignore unsupported MediaSession handlers
+      // ignore invalid position state
     }
-  }, [deckSong, effectiveMood?.label, togglePlay, handlePrevSong, handleNextSong, skipSec]);
-
-  useEffect(() => {
-    if ('mediaSession' in navigator) {
-      navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
-    }
-  }, [isPlaying]);
+  }, [deckSong?.id, durationSec, playbackRate, Math.floor(currentSec / 2)]);
 
   // Record play count once per track start
   useEffect(() => {
@@ -1717,7 +1720,7 @@ export default function App() {
               ? `Audio ready (${fmt})${where}!`
               : res.recoveredFrom
                 ? `Loaded ${fmt} from ${res.recoveredFrom}${where}!`
-                : `Saved ${fmt} audio${where} — syncing to Cloud DB!`,
+                : `Saved ${fmt} audio${where}!`,
             'good',
             3600
           );
@@ -1810,7 +1813,7 @@ export default function App() {
         showToast(
           fromCache
             ? `Loaded saved ${friendly}!`
-            : `${friendly[0].toUpperCase() + friendly.slice(1)} saved & syncing to GitHub!`,
+            : `${friendly[0].toUpperCase() + friendly.slice(1)} saved!`,
           'good',
           2800
         );
@@ -2368,6 +2371,7 @@ export default function App() {
     videoExportOpen ||
     tvCastOpen ||
     statsOpen ||
+    loginOpen ||
     paletteOpen;
   const studioActive =
     stemMode !== 'original' ||
@@ -2859,15 +2863,28 @@ export default function App() {
             </button>
           )}
 
-          {updateInfo?.hasUpdate && (
+          {(updateInfo?.hasUpdate || updateInfo?.downloadState?.status === 'ready') && (
             <button
               type="button"
               className="btn-accent btn-xs"
               onClick={() => setSettingsOpen(true)}
-              title={`Update available: ${updateInfo.latestTag}`}
+              title={
+                updateInfo?.downloadState?.status === 'ready'
+                  ? `Update ${updateInfo.downloadState.tag || updateInfo.latestTag} downloaded & ready — click to install!`
+                  : updateInfo?.downloadState?.label || `Update available: ${updateInfo.latestTag}`
+              }
             >
-              <RefreshCw size={12} />
-              <span>Update {updateInfo.latestTag}</span>
+              <RefreshCw
+                size={12}
+                className={updateInfo?.downloadState?.status === 'downloading' ? 'spin' : ''}
+              />
+              <span>
+                {updateInfo?.downloadState?.status === 'ready'
+                  ? `Install Update ${updateInfo.downloadState.tag || updateInfo.latestTag}`
+                  : updateInfo?.downloadState?.status === 'downloading'
+                    ? `Downloading ${Math.round((updateInfo.downloadState.progress || 0) * 100)}%`
+                    : `Update ${updateInfo.latestTag}`}
+              </span>
             </button>
           )}
 
@@ -2944,7 +2961,6 @@ export default function App() {
               onRunAiSync={() => runAiSync(activeSong)}
               onFetchLyrics={() => fetchLocalLyrics(activeSong)}
               onDownloadYtAudio={() => downloadYtAudio(activeSong)}
-              onSaveMp3={() => saveAndDownloadMp3(activeSong)}
               onAttachAudio={openQuickAudioPicker}
               onOpenEdit={() => setEditOpen(true)}
               onOpenMood={() => setMoodOpen(true)}
@@ -3301,7 +3317,7 @@ export default function App() {
         onToggleShuffle={() => setShuffle((v) => !v)}
         onCycleRepeat={cycleRepeat}
         onFillQueueFromLibrary={() => {
-          const rest = songs.filter((s) => s.id !== deckSong?.id).map((s) => s.id);
+          const rest = playbackList.filter((s) => s.id !== deckSong?.id).map((s) => s.id);
           setQueueIds(rest);
           showToast(`Queued ${rest.length} tracks`, 'info', 1600);
         }}

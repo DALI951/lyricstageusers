@@ -22,6 +22,7 @@ export default function PosterModal({
   const [showSecondary, setShowSecondary] = useState(true);
   const [showMoodBadge, setShowMoodBadge] = useState(true);
   const [copiedImg, setCopiedImg] = useState(false);
+  const [copyErr, setCopyErr] = useState(false);
   const canvasRef = useRef(null);
 
   useEffect(() => {
@@ -91,15 +92,21 @@ export default function PosterModal({
 
   const handleCopyImage = async () => {
     const canvas = canvasRef.current;
-    if (!canvas || typeof ClipboardItem === 'undefined' || !navigator.clipboard?.write) return;
+    if (!canvas || typeof ClipboardItem === 'undefined' || !navigator.clipboard?.write) {
+      setCopyErr(true);
+      setTimeout(() => setCopyErr(false), 2400);
+      return;
+    }
     try {
       const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
       if (!blob) return;
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
       setCopiedImg(true);
+      setCopyErr(false);
       setTimeout(() => setCopiedImg(false), 2200);
     } catch {
-      // Fallback gracefully if clipboard image write is blocked
+      setCopyErr(true);
+      setTimeout(() => setCopyErr(false), 2400);
     }
   };
 
@@ -198,7 +205,7 @@ export default function PosterModal({
               </button>
               <button type="button" className="btn-ghost" onClick={handleCopyImage} title="Copy PNG image straight to clipboard">
                 {copiedImg ? <Check size={15} /> : <Copy size={15} />}
-                {copiedImg ? 'Copied!' : 'Copy'}
+                {copiedImg ? 'Copied!' : copyErr ? 'Use Download' : 'Copy'}
               </button>
             </div>
           </div>

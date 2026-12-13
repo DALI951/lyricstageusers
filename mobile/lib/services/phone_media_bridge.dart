@@ -60,23 +60,48 @@ class PhoneMediaBridge {
   static const String _ignoredPrefKey = 'ls_scan_ignored_v1';
   static const String _importedPrefKey = 'ls_scan_imported_v1';
   static void Function(String text)? _sharedTextHandler;
+  static final Set<void Function(Map<String, dynamic> state)> _updateStateListeners = {};
   static bool _channelHandlerBound = false;
+
+  static void _ensureChannelHandler() {
+    if (_channelHandlerBound) return;
+    _channelHandlerBound = true;
+    _ch.setMethodCallHandler((call) async {
+      if (call.method == 'onSharedText') {
+        final text = (call.arguments ?? '').toString().trim();
+        if (text.isNotEmpty) {
+          _sharedTextHandler?.call(text);
+        }
+      } else if (call.method == 'onUpdateDownloadState') {
+        if (call.arguments is Map) {
+          final map = Map<String, dynamic>.from(call.arguments as Map);
+          for (final cb in List<void Function(Map<String, dynamic>)>.from(_updateStateListeners)) {
+            cb(map);
+          }
+        }
+      }
+    });
+  }
 
   /// Registers a listener for live Android Share-Sheet (`ACTION_SEND`) payloads
   /// while the app is already running.
   static void setSharedTextListener(void Function(String text)? onSharedText) {
     _sharedTextHandler = onSharedText;
-    if (!_channelHandlerBound) {
-      _channelHandlerBound = true;
-      _ch.setMethodCallHandler((call) async {
-        if (call.method == 'onSharedText') {
-          final text = (call.arguments ?? '').toString().trim();
-          if (text.isNotEmpty) {
-            _sharedTextHandler?.call(text);
-          }
-        }
-      });
-    }
+    _ensureChannelHandler();
+  }
+
+  /// Registers a listener for live background APK update download progress / ready events.
+  static void addUpdateDownloadListener(
+    void Function(Map<String, dynamic> state) onState,
+  ) {
+    _updateStateListeners.add(onState);
+    _ensureChannelHandler();
+  }
+
+  static void removeUpdateDownloadListener(
+    void Function(Map<String, dynamic> state) onState,
+  ) {
+    _updateStateListeners.remove(onState);
   }
 
   /// Returns and clears any Android Share-Sheet text that launched the app.
@@ -274,6 +299,64 @@ class PhoneMediaBridge {
       'apkPath': apkPath,
     });
     return status ?? 'launched';
+  }
+
+  /// Starts the native resumable background foreground service to download an update APK.
+  /// Survives Wi-Fi switches and app removal from Recents.
+  static Future<Map<String, dynamic>> startBackgroundUpdateDownload({
+    required String tag,
+    required String apkUrl,
+    String apkName = '',
+    int apkSizeBytes = 0,
+    String checksumUrl = '',
+    String releaseUrl = '',
+  }) async {
+    if (!Platform.isAndroid) return const {'status': 'unsupported'};
+    final raw = await _ch.invokeMethod<Map<dynamic, dynamic>>(
+      'startBackgroundUpdateDownload',
+      {
+        'tag': tag,
+        'apkUrl': apkUrl,
+        'apkName': apkName,
+        'apkSizeBytes': apkSizeBytes,
+        'checksumUrl': checksumUrl,
+        'releaseUrl': releaseUrl,
+      },
+    );
+    return raw != null ? Map<String, dynamic>.from(raw) : const {'status': 'idle'};
+  }
+
+  /// Reads the live background download state or any already-downloaded ready APK on disk.
+  static Future<Map<String, dynamic>> getUpdateDownloadState() async {
+    if (!Platform.isAndroid) return const {'status': 'idle'};
+    try {
+      final raw = await _ch.invokeMethod<Map<dynamic, dynamic>>('getUpdateDownloadState');
+      return raw != null ? Map<String, dynamic>.from(raw) : const {'status': 'idle'};
+    } catch (_) {
+      return const {'status': 'idle'};
+    }
+  }
+
+  static Future<void> showUpdateReadyNotification({
+    required String tag,
+    required String apkPath,
+    bool verifiedSha256 = false,
+  }) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _ch.invokeMethod<bool>('showUpdateReadyNotification', {
+        'tag': tag,
+        'apkPath': apkPath,
+        'verifiedSha256': verifiedSha256,
+      });
+    } catch (_) {}
+  }
+
+  static Future<void> clearReadyUpdate() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _ch.invokeMethod<bool>('clearReadyUpdate');
+    } catch (_) {}
   }
 
   // ---- Persistent "Never Scan Again" ignore list ----

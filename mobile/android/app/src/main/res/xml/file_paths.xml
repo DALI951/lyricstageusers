@@ -2,5 +2,6 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <cache-path name="apk_updates" path="updates/" />
     <cache-path name="cache_root" path="." />
+    <files-path name="apk_updates_files" path="updates/" />
     <files-path name="files_root" path="." />
 </paths>

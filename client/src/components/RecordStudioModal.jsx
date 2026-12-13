@@ -55,6 +55,7 @@ export default function RecordStudioModal({
   const backingBufferRef = useRef(null);
   const vocalBufferRef = useRef(null);
   const recordStartOffsetRef = useRef(0);
+  const takeCounterRef = useRef(0);
 
   // Active recording / preview Web Audio handles
   const recCtxRef = useRef(null);
@@ -118,6 +119,7 @@ export default function RecordStudioModal({
       setErrorMsg('');
       setTakes([]);
       setActiveTakeIdx(0);
+      takeCounterRef.current = 0;
     }
     return () => {
       stopPreview();
@@ -241,12 +243,14 @@ export default function RecordStudioModal({
           const decoded = await decodeCtx.decodeAudioData(ab);
           decodeCtx.close().catch(() => {});
           vocalBufferRef.current = decoded;
+          takeCounterRef.current += 1;
+          const takeNum = takeCounterRef.current;
           setTakes((prev) => {
             const next = [
               ...prev.slice(-4),
               {
                 id: Date.now(),
-                label: `Take ${prev.length + 1}`,
+                label: `Take ${takeNum}`,
                 durationSec: decoded.duration,
                 startOffset: recordStartOffsetRef.current,
                 buffer: decoded,

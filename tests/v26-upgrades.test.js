@@ -104,12 +104,11 @@ test('analyzeLibraryHealth computes stats, top songs/artists, moods, and duplica
   }
 });
 
-test('desktop shell has tray + global media keys and extension has shortcut + now-playing controls', () => {
+test('desktop shell has background tray + update notifier, extension has shortcut + now-playing, and stage removes redundant Download MP3', () => {
   const mainSrc = fs.readFileSync(path.join(root, 'desktop', 'main.cjs'), 'utf8');
   assert.match(mainSrc, /createSystemTray/);
-  assert.match(mainSrc, /MediaPlayPause/);
-  assert.match(mainSrc, /MediaNextTrack/);
-  assert.match(mainSrc, /MediaPreviousTrack/);
+  assert.match(mainSrc, /__lyricstageOnUpdateReady/);
+  assert.match(mainSrc, /mainWindow\.hide\(\)/);
 
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'extension', 'manifest.json'), 'utf8'));
   assert.equal(manifest.commands['send-current-tab'].suggested_key.default, 'Alt+Shift+L');
@@ -117,4 +116,118 @@ test('desktop shell has tray + global media keys and extension has shortcut + no
   const popupHtml = fs.readFileSync(path.join(root, 'extension', 'popup.html'), 'utf8');
   assert.match(popupHtml, /id="now-playing"/);
   assert.match(popupHtml, /id="np-play"/);
+
+  const bgJs = fs.readFileSync(path.join(root, 'extension', 'background.js'), 'utf8');
+  assert.match(bgJs, /return \{ ok: true, \.\.\.data \}/);
+
+  const stageSrc = fs.readFileSync(path.join(root, 'client', 'src', 'components', 'KaraokeStage.jsx'), 'utf8');
+  assert.doesNotMatch(stageSrc, />Download MP3</);
+
+  const serverSrc = fs.readFileSync(path.join(root, 'server', 'index.js'), 'utf8');
+  assert.doesNotMatch(serverSrc, /\bbroadcastEvent\(/);
+  assert.doesNotMatch(serverSrc, /\bscheduleCloudSync\(/);
+  assert.match(serverSrc, /res\.json\(\{ ok: true, state: _latestRemoteState \}\)/);
+});
+
+test('update-downloader resumes mid-stream network drops via HTTP Range 206 and cleans stale installers', async () => {
+  const {
+    downloadFileResumable,
+    readReadyUpdate,
+    saveReadyUpdate,
+    parseContentRangeTotal,
+  } = await import('../server/lib/update-downloader.js');
+
+  assert.equal(parseContentRangeTotal('bytes 5000-19999/20000'), 20000);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ls-upd-resume-'));
+  try {
+    // 24 KB fake installer payload
+    const fullPayload = Buffer.alloc(24 * 1024, 0x41);
+    for (let i = 0; i < fullPayload.length; i++) fullPayload[i] = i % 251;
+
+    const rangeHeadersSeen = [];
+    let callCount = 0;
+
+    const fakeFetch = async (_url, opts) => {
+      callCount++;
+      const rangeHeader = opts?.headers?.Range || '';
+      rangeHeadersSeen.push(rangeHeader);
+
+      if (callCount === 1) {
+        // First request sends first 10 KB then drops connection (simulates Wi-Fi switch!)
+        const firstChunk = fullPayload.subarray(0, 10 * 1024);
+        let sent = false;
+        return {
+          status: 200,
+          ok: true,
+          headers: new Headers({ 'content-length': String(fullPayload.length) }),
+          body: new ReadableStream({
+            pull(ctrl) {
+              if (!sent) {
+                sent = true;
+                ctrl.enqueue(firstChunk);
+              } else {
+                ctrl.error(new Error('Simulated Wi-Fi switch disconnect'));
+              }
+            },
+          }),
+        };
+      }
+
+      // Second request MUST carry Range: bytes=10240- and receive HTTP 206 Partial Content!
+      const m = /^bytes=(\d+)-$/.exec(rangeHeader);
+      assert.ok(m, `Expected Range header on resume, got "${rangeHeader}"`);
+      const offset = parseInt(m[1], 10);
+      assert.equal(offset, 10 * 1024);
+      const rest = fullPayload.subarray(offset);
+      return {
+        status: 206,
+        ok: true,
+        headers: new Headers({
+          'content-length': String(rest.length),
+          'content-range': `bytes ${offset}-${fullPayload.length - 1}/${fullPayload.length}`,
+        }),
+        body: new ReadableStream({
+          start(ctrl) {
+            ctrl.enqueue(rest);
+            ctrl.close();
+          },
+        }),
+      };
+    };
+
+    const destPath = path.join(tmpDir, 'LyricStage-Setup.exe');
+    const res = await downloadFileResumable({
+      url: 'https://example.test/LyricStage-Setup.exe',
+      destPath,
+      expectedSize: fullPayload.length,
+      maxAttempts: 4,
+      retryBaseMs: 20,
+      fetchImpl: fakeFetch,
+    });
+
+    assert.equal(callCount, 2);
+    assert.deepEqual(rangeHeadersSeen, ['', `bytes=${10 * 1024}-`]);
+    assert.equal(res.sizeBytes, fullPayload.length);
+    assert.deepEqual(fs.readFileSync(destPath), fullPayload);
+
+    // Save ready metadata and confirm detection for older installed version + auto-cleanup after upgrade
+    saveReadyUpdate(tmpDir, {
+      tag: 'v9.9.9',
+      assetName: 'LyricStage-Setup.exe',
+      filePath: destPath,
+      verifiedSha256: true,
+    });
+    const ready = readReadyUpdate(tmpDir, '2.6.2');
+    assert.equal(ready?.status, 'ready');
+    assert.equal(ready?.tag, 'v9.9.9');
+    assert.equal(ready?.verifiedSha256, true);
+
+    // Once user is running v9.9.9, stale installer is cleaned up automatically
+    const afterUpgrade = readReadyUpdate(tmpDir, '9.9.9');
+    assert.equal(afterUpgrade, null);
+    assert.equal(fs.existsSync(destPath), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

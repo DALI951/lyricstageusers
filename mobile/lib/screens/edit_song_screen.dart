@@ -283,6 +283,7 @@ class _EditSongScreenState extends State<EditSongScreen> {
       final rawLyrics = _lyricsCtrl.text;
       final rebuilt = EditSongScreen.rebuildCuesForEditedLyrics(latest, rawLyrics);
       final cleanTags = _tagsCtrl.text.trim();
+      final lineCountChanged = rebuilt.cues.length != latest.cues.length;
       final updated = latest.copyWith(
         title: cleanTitle,
         artist: _artistCtrl.text.trim(),
@@ -291,6 +292,7 @@ class _EditSongScreenState extends State<EditSongScreen> {
         rawLyrics: rawLyrics,
         cues: rebuilt.cues,
         timingSource: rebuilt.timingSource,
+        tracks: lineCountChanged ? const {} : latest.tracks,
       );
       final saved = await widget.repo.upsertSong(updated, urgentSync: true);
       if (mounted) {

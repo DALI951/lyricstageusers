@@ -528,27 +528,36 @@ export default function PlayerDock({
                     <span>Edit Lyrics &amp; Audio</span>
                   </button>
 
-                  {song.cues?.length > 0 && (
+                  {(song.cues?.length > 0 || song.audioUrl) && (
                     <>
                       <div className="pop-divider" />
-                      <div className="pop-section-label">Export Subtitles &amp; Karaoke</div>
+                      <div className="pop-section-label">Export Subtitles &amp; Media</div>
                       <div className="pop-export-grid">
-                        <a href={api.exportUrl(song.id, { format: 'lrc', track: primaryTrack })} className="btn-ghost btn-xs" download>
-                          <Download size={12} /> .LRC
-                        </a>
-                        <a href={api.exportUrl(song.id, { format: 'elrc', track: primaryTrack })} className="btn-ghost btn-xs" download title="Word-level <mm:ss.xx> karaoke LRC">
-                          <Download size={12} /> .eLRC
-                        </a>
-                        <a href={api.exportUrl(song.id, { format: 'srt', track: primaryTrack, secondary: secondaryTrack })} className="btn-ghost btn-xs" download>
-                          <Download size={12} /> .SRT
-                        </a>
-                        <a href={api.exportUrl(song.id, { format: 'vtt', track: primaryTrack, secondary: secondaryTrack })} className="btn-ghost btn-xs" download>
-                          <Download size={12} /> .VTT
-                        </a>
-                        <a href={api.exportUrl(song.id, { format: 'ass', track: primaryTrack, secondary: secondaryTrack })} className="btn-ghost btn-xs" download title="VLC / ffmpeg progressive \\kf karaoke wipe">
-                          <Download size={12} /> .ASS
-                        </a>
-                        {onOpenVideoExport && (
+                        {song.cues?.length > 0 && (
+                          <>
+                            <a href={api.exportUrl(song.id, { format: 'lrc', track: primaryTrack })} className="btn-ghost btn-xs" download>
+                              <Download size={12} /> .LRC
+                            </a>
+                            <a href={api.exportUrl(song.id, { format: 'elrc', track: primaryTrack })} className="btn-ghost btn-xs" download title="Word-level <mm:ss.xx> karaoke LRC">
+                              <Download size={12} /> .eLRC
+                            </a>
+                            <a href={api.exportUrl(song.id, { format: 'srt', track: primaryTrack, secondary: secondaryTrack })} className="btn-ghost btn-xs" download>
+                              <Download size={12} /> .SRT
+                            </a>
+                            <a href={api.exportUrl(song.id, { format: 'vtt', track: primaryTrack, secondary: secondaryTrack })} className="btn-ghost btn-xs" download>
+                              <Download size={12} /> .VTT
+                            </a>
+                            <a href={api.exportUrl(song.id, { format: 'ass', track: primaryTrack, secondary: secondaryTrack })} className="btn-ghost btn-xs" download title="VLC / ffmpeg progressive \\kf karaoke wipe">
+                              <Download size={12} /> .ASS
+                            </a>
+                          </>
+                        )}
+                        {song.audioUrl && (
+                          <a href={api.audioDownloadUrl(song.id)} className="btn-ghost btn-xs" download title="Save a copy of this track's MP3 file">
+                            <Download size={12} /> .MP3
+                          </a>
+                        )}
+                        {song.cues?.length > 0 && onOpenVideoExport && (
                           <button
                             type="button"
                             className="btn-ghost btn-xs"

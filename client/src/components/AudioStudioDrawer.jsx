@@ -414,7 +414,7 @@ export default function AudioStudioDrawer({
                 </button>
               ))}
             </div>
-            <p className="studio-hint">Uses analog tape-style pitch scaling (`preservesPitch = false`).</p>
+            <p className="studio-hint">Shifts pitch and tempo together like classic analog tape.</p>
           </section>
 
           {/* Mastering: Auto-Level Loudness, Stereo Width & Smooth Track Crossfade */}

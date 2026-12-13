@@ -29,13 +29,60 @@ class AppUpdateInfo {
   });
 }
 
+class UpdateDownloadState {
+  final String status; // idle | downloading | waiting_network | verifying | ready | error
+  final String tag;
+  final double progress;
+  final int bytesDownloaded;
+  final int totalBytes;
+  final String label;
+  final String apkPath;
+  final bool verifiedSha256;
+  final String error;
+
+  const UpdateDownloadState({
+    this.status = 'idle',
+    this.tag = '',
+    this.progress = 0,
+    this.bytesDownloaded = 0,
+    this.totalBytes = 0,
+    this.label = '',
+    this.apkPath = '',
+    this.verifiedSha256 = false,
+    this.error = '',
+  });
+
+  bool get isReady => status == 'ready' && apkPath.isNotEmpty;
+  bool get isActive =>
+      status == 'downloading' ||
+      status == 'waiting_network' ||
+      status == 'verifying';
+  bool get isWaitingNetwork => status == 'waiting_network';
+
+  factory UpdateDownloadState.fromMap(Map<String, dynamic> m) =>
+      UpdateDownloadState(
+        status: (m['status'] ?? 'idle').toString(),
+        tag: (m['tag'] ?? '').toString(),
+        progress: (m['progress'] is num)
+            ? (m['progress'] as num).toDouble().clamp(0.0, 1.0)
+            : 0.0,
+        bytesDownloaded: (m['bytesDownloaded'] is num)
+            ? (m['bytesDownloaded'] as num).toInt()
+            : 0,
+        totalBytes:
+            (m['totalBytes'] is num) ? (m['totalBytes'] as num).toInt() : 0,
+        label: (m['label'] ?? '').toString(),
+        apkPath: (m['apkPath'] ?? '').toString(),
+        verifiedSha256: m['verifiedSha256'] == true,
+        error: (m['error'] ?? '').toString(),
+      );
+}
+
 class UpdaterService {
   /// Real installed version. The CI release build passes `--dart-define=APP_VERSION=x.y.z`
   /// (read from pubspec.yaml); the literal here is only the local/dev fallback.
-  /// It used to be hardcoded '2.3.0', which made the app nag "update to 2.4.1"
-  /// while already running 2.4.1 (fixed 2026-12-08).
   static const String currentVersion = String.fromEnvironment(
-    'APP_VERSION', defaultValue: '1.1.1',
+    'APP_VERSION', defaultValue: '1.1.2',
   );
   static const String githubRepo = 'DALI951/lyricstageusers';
 
@@ -136,29 +183,133 @@ class UpdaterService {
     );
   }
 
-  /// Downloads the release APK into cache/updates/, verifies its SHA-256 digest
-  /// against SHA256SUMS.txt (when present), and triggers Android's native installer.
-  /// Returns `'launched'` or `'needs_permission'` (and cached APK path for instant retry).
+  /// Checks whether an update is currently downloading or ALREADY downloaded & ready on disk.
+  /// Automatically cleans up stale ready APKs whose version is <= the currently installed version.
+  static Future<UpdateDownloadState> getCurrentDownloadState() async {
+    final raw = await PhoneMediaBridge.getUpdateDownloadState();
+    final st = UpdateDownloadState.fromMap(raw);
+    if (st.isReady && st.tag.isNotEmpty) {
+      if (compareSemver(st.tag, currentVersion) <= 0) {
+        // User already installed this version (or newer) — clean up old APK & notification.
+        await PhoneMediaBridge.clearReadyUpdate();
+        return const UpdateDownloadState();
+      }
+      if (!await File(st.apkPath).exists()) {
+        await PhoneMediaBridge.clearReadyUpdate();
+        return const UpdateDownloadState();
+      }
+    }
+    return st;
+  }
+
+  /// Kicks off the native Android resumable foreground download service.
+  /// Survives Wi-Fi switches (HTTP Range resume) and works while out of the app.
+  static Future<UpdateDownloadState> startBackgroundDownload(
+    AppUpdateInfo info,
+  ) async {
+    if (info.apkUrl.isEmpty) {
+      return const UpdateDownloadState(
+        status: 'error',
+        error: 'Release does not contain an APK asset.',
+      );
+    }
+    final raw = await PhoneMediaBridge.startBackgroundUpdateDownload(
+      tag: info.latestTag,
+      apkUrl: info.apkUrl,
+      apkName: info.apkName,
+      apkSizeBytes: info.apkSizeBytes,
+      checksumUrl: info.checksumUrl,
+      releaseUrl: info.releaseUrl,
+    );
+    return UpdateDownloadState.fromMap(raw);
+  }
+
+  /// Full automatic update check:
+  /// 1) Immediately detects any already-downloaded APK waiting on disk (even offline)
+  ///    and refreshes the "Install Update" notification.
+  /// 2) Checks GitHub Releases; if a newer version exists and isn't already ready,
+  ///    starts downloading it directly in the resumable background service!
+  static Future<({AppUpdateInfo? info, UpdateDownloadState state})>
+      checkAndAutoDownload() async {
+    var curState = await getCurrentDownloadState();
+    if (curState.isReady) {
+      await PhoneMediaBridge.showUpdateReadyNotification(
+        tag: curState.tag,
+        apkPath: curState.apkPath,
+        verifiedSha256: curState.verifiedSha256,
+      );
+    }
+
+    try {
+      final info = await checkLatest();
+      if (!info.hasUpdate) {
+        return (info: info, state: curState);
+      }
+
+      // Already downloaded this exact latest tag (or newer)? Ready to install immediately!
+      if (curState.isReady && compareSemver(curState.tag, info.latestTag) >= 0) {
+        return (info: info, state: curState);
+      }
+
+      // Auto-start resumable background download immediately on Android!
+      if (Platform.isAndroid && info.apkUrl.isNotEmpty) {
+        curState = await startBackgroundDownload(info);
+      }
+      return (info: info, state: curState);
+    } catch (_) {
+      // Offline or GitHub unreachable: still surface any already-downloaded ready APK!
+      return (info: null, state: curState);
+    }
+  }
+
+  /// Pure helper for parsing `Content-Range: bytes start-end/total` response headers.
+  static int? parseContentRangeTotal(String? header) {
+    if (header == null || header.isEmpty) return null;
+    final idx = header.lastIndexOf('/');
+    if (idx < 0) return null;
+    final parsed = int.tryParse(header.substring(idx + 1).trim());
+    return (parsed != null && parsed > 0) ? parsed : null;
+  }
+
+  /// Downloads the release APK with HTTP Range resume (fallback when called directly
+  /// or on non-Android), verifies SHA-256, and triggers Android's native installer.
   static Future<({String status, String apkPath, bool verifiedSha256})>
       downloadAndInstall(
     AppUpdateInfo info, {
     void Function(double progress, String label)? onProgress,
   }) async {
+    // Check if native background downloader already finished this exact tag!
+    final nativeState = await getCurrentDownloadState();
+    if (nativeState.isReady &&
+        compareSemver(nativeState.tag, info.latestTag) >= 0 &&
+        await File(nativeState.apkPath).exists()) {
+      onProgress?.call(1.0, 'Opening Android installer…');
+      final st = await PhoneMediaBridge.installApk(nativeState.apkPath);
+      return (
+        status: st,
+        apkPath: nativeState.apkPath,
+        verifiedSha256: nativeState.verifiedSha256,
+      );
+    }
+
     if (info.apkUrl.isEmpty) {
       throw Exception('Release ${info.latestTag} does not contain an APK asset.');
     }
-    final cacheDir = await getTemporaryDirectory();
-    final updDir = Directory('${cacheDir.path}/updates');
+    final appDir = await getApplicationSupportDirectory();
+    final updDir = Directory('${appDir.path}/updates');
     await updDir.create(recursive: true);
 
     final safeTag = info.latestTag.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
     final apkFile = File('${updDir.path}/lyricstage-$safeTag.apk');
     final tmpFile = File('${apkFile.path}.part');
 
-    // Clean stale older update APKs
+    // Clean stale older update APKs (keep our own .part so Wi-Fi interruptions resume!)
     try {
       await for (final ent in updDir.list()) {
-        if (ent is File && ent.path != apkFile.path && ent.path.endsWith('.apk')) {
+        if (ent is File &&
+            ent.path != apkFile.path &&
+            ent.path != tmpFile.path &&
+            (ent.path.endsWith('.apk') || ent.path.endsWith('.apk.part'))) {
           await ent.delete().catchError((_) => ent);
         }
       }
@@ -169,50 +320,93 @@ class UpdaterService {
         await apkFile.length() == info.apkSizeBytes;
 
     if (!reuseCached) {
-      onProgress?.call(0.02, 'Connecting to GitHub Releases…');
-      final client = http.Client();
-      try {
-        final req = http.Request('GET', Uri.parse(info.apkUrl))
-          ..headers['User-Agent'] = 'LyricStage-Android/$currentVersion'
-          ..followRedirects = true;
-        final res = await client.send(req).timeout(const Duration(seconds: 30));
-        if (res.statusCode != 200) {
-          throw Exception('APK download returned HTTP ${res.statusCode}');
-        }
-        final total = res.contentLength ?? info.apkSizeBytes;
-        final sink = tmpFile.openWrite();
-        var got = 0;
+      var total = info.apkSizeBytes;
+      var attempt = 0;
+      while (attempt < 6) {
+        attempt++;
+        final existing = await tmpFile.exists() ? await tmpFile.length() : 0;
+        if (existing > 0 && total > 0 && existing == total) break;
+
+        onProgress?.call(
+          total > 0 ? (existing / total).clamp(0.02, 0.96) : 0.02,
+          existing > 0
+              ? 'Resuming ${info.latestTag} from ${(existing / (1024 * 1024)).toStringAsFixed(1)} MB…'
+              : 'Connecting to GitHub Releases…',
+        );
+
+        final client = http.Client();
         try {
-          await for (final chunk in res.stream.timeout(const Duration(seconds: 40))) {
-            sink.add(chunk);
-            got += chunk.length;
-            if (total > 0) {
-              final frac = (got / total).clamp(0.0, 0.96);
-              final mbGot = (got / (1024 * 1024)).toStringAsFixed(1);
-              final mbTot = (total / (1024 * 1024)).toStringAsFixed(1);
-              onProgress?.call(frac, 'Downloading ${info.latestTag}… $mbGot / $mbTot MB');
-            } else {
-              onProgress?.call(0.3, 'Downloading ${info.latestTag}… ${(got / (1024 * 1024)).toStringAsFixed(1)} MB');
-            }
+          final req = http.Request('GET', Uri.parse(info.apkUrl))
+            ..headers['User-Agent'] = 'LyricStage-Android/$currentVersion'
+            ..followRedirects = true;
+          if (existing > 0) {
+            req.headers['Range'] = 'bytes=$existing-';
           }
-          await sink.flush();
+          final res = await client.send(req).timeout(const Duration(seconds: 30));
+          if (res.statusCode == 416 && total > 0 && existing >= total) {
+            break;
+          }
+          if (res.statusCode != 200 && res.statusCode != 206) {
+            throw Exception('APK download returned HTTP ${res.statusCode}');
+          }
+          final resumed = res.statusCode == 206 && existing > 0;
+          final rangeTot = parseContentRangeTotal(res.headers['content-range']);
+          if (resumed && rangeTot != null) {
+            total = rangeTot;
+          } else if (resumed && (res.contentLength ?? 0) > 0) {
+            total = existing + res.contentLength!;
+          } else if (!resumed && (res.contentLength ?? 0) > 0) {
+            total = res.contentLength!;
+          }
+
+          final sink = tmpFile.openWrite(
+            mode: resumed ? FileMode.append : FileMode.write,
+          );
+          var got = resumed ? existing : 0;
+          try {
+            await for (final chunk
+                in res.stream.timeout(const Duration(seconds: 40))) {
+              sink.add(chunk);
+              got += chunk.length;
+              if (total > 0) {
+                final frac = (got / total).clamp(0.0, 0.96);
+                final mbGot = (got / (1024 * 1024)).toStringAsFixed(1);
+                final mbTot = (total / (1024 * 1024)).toStringAsFixed(1);
+                onProgress?.call(
+                    frac, 'Downloading ${info.latestTag}… $mbGot / $mbTot MB');
+              } else {
+                onProgress?.call(
+                  0.3,
+                  'Downloading ${info.latestTag}… ${(got / (1024 * 1024)).toStringAsFixed(1)} MB',
+                );
+              }
+            }
+            await sink.flush();
+          } finally {
+            await sink.close();
+          }
+
+          final len = await tmpFile.length();
+          if (total > 0 && len < total) {
+            // Interrupted mid-stream — retry & resume from saved bytes!
+            await Future<void>.delayed(Duration(seconds: attempt * 2));
+            continue;
+          }
+          break;
+        } catch (e) {
+          // NEVER delete tmpFile on network error so the next attempt resumes!
+          if (attempt >= 6) rethrow;
+          await Future<void>.delayed(Duration(seconds: attempt * 2));
         } finally {
-          await sink.close();
+          client.close();
         }
-        if (await tmpFile.length() < 500000) {
-          await tmpFile.delete().catchError((_) => tmpFile);
-          throw Exception('Downloaded APK file appears incomplete.');
-        }
-        if (await apkFile.exists()) await apkFile.delete();
-        await tmpFile.rename(apkFile.path);
-      } catch (e) {
-        if (await tmpFile.exists()) {
-          await tmpFile.delete().catchError((_) => tmpFile);
-        }
-        rethrow;
-      } finally {
-        client.close();
       }
+
+      if (!await tmpFile.exists() || await tmpFile.length() < 500000) {
+        throw Exception('Downloaded APK file appears incomplete.');
+      }
+      if (await apkFile.exists()) await apkFile.delete();
+      await tmpFile.rename(apkFile.path);
     }
 
     // Verify SHA-256 against SHA256SUMS.txt if published with release
@@ -227,7 +421,8 @@ class UpdaterService {
           String? expected;
           for (final rawLine in sr.body.split(RegExp(r'\r?\n'))) {
             final line = rawLine.trim();
-            if (line.endsWith(' ${info.apkName}') || line.endsWith('*${info.apkName}')) {
+            if (line.endsWith(' ${info.apkName}') ||
+                line.endsWith('*${info.apkName}')) {
               final tok = line.split(RegExp(r'\s+')).first.toLowerCase();
               if (RegExp(r'^[0-9a-f]{64}$').hasMatch(tok)) {
                 expected = tok;
@@ -243,14 +438,14 @@ class UpdaterService {
                 .join();
             if (actual != expected) {
               await apkFile.delete().catchError((_) => apkFile);
-              throw Exception('APK SHA-256 checksum mismatch — download aborted safely.');
+              throw Exception(
+                  'APK SHA-256 checksum mismatch — download aborted safely.');
             }
             verified = true;
           }
         }
       } catch (e) {
         if (e.toString().contains('checksum mismatch')) rethrow;
-        // Network error fetching checksum file alone shouldn't block install if APK downloaded cleanly
       }
     }
 

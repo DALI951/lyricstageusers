@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, Tray, globalShortcut, nativeImage, shell, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, Menu, Tray, nativeImage, shell, ipcMain, dialog, Notification } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -11,6 +11,8 @@ let mainWindow = null;
 let tray = null;
 let serverHandle = null;
 let isQuitting = false;
+let allowWindowCloseQuit = false;
+let readyUpdateMeta = null;
 
 // Ensure single desktop instance
 const gotLock = app.requestSingleInstanceLock();
@@ -137,6 +139,28 @@ async function ensureEmbeddedServer() {
     setTimeout(() => focusMainWindow(), 250);
   };
 
+  // Show native desktop notification & add "Install Update" to System Tray when ready
+  globalThis.__lyricstageOnUpdateReady = (meta) => {
+    if (!meta?.tag) return;
+    const isNew = readyUpdateMeta?.tag !== meta.tag;
+    readyUpdateMeta = meta;
+    refreshTrayMenu();
+    if (isNew && Notification && Notification.isSupported()) {
+      try {
+        const n = new Notification({
+          title: `Install Update — LyricStage ${meta.tag}`,
+          body: 'Update downloaded & verified in background. Click here to install now.',
+        });
+        n.on('click', () => {
+          triggerInstallFromDesktop();
+        });
+        n.show();
+      } catch {
+        // ignore notification errors
+      }
+    }
+  };
+
   if (await isServerHealthy()) {
     return;
   }
@@ -200,8 +224,14 @@ function createMainWindow() {
     mainWindow.show();
   });
 
-  mainWindow.on('close', () => {
+  mainWindow.on('close', (event) => {
     saveWindowState(mainWindow);
+    // Keep playing in the background via the System Tray when the user clicks X.
+    // Right-click Tray -> Quit LyricStage (or Ctrl+Q) exits completely.
+    if (tray && !allowWindowCloseQuit && !isQuitting && process.platform === 'win32') {
+      event.preventDefault();
+      mainWindow.hide();
+    }
   });
 
   mainWindow.on('closed', () => {
@@ -238,6 +268,66 @@ function sendDeckCommand(command) {
   }).catch(() => {});
 }
 
+function triggerInstallFromDesktop() {
+  allowWindowCloseQuit = true;
+  fetch(`${APP_URL}/api/update/install`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ force: false }),
+  }).catch(() => {
+    focusMainWindow();
+  });
+}
+
+function refreshTrayMenu() {
+  if (!tray) return;
+  const items = [];
+  if (readyUpdateMeta?.tag) {
+    items.push({
+      label: `Install Update ${readyUpdateMeta.tag} (Ready)`,
+      click: () => triggerInstallFromDesktop(),
+    });
+    items.push({ type: 'separator' });
+  }
+  items.push(
+    {
+      label: 'Show / Focus LyricStage',
+      click: () => focusMainWindow(),
+    },
+    { type: 'separator' },
+    {
+      label: 'Play / Pause',
+      click: () => sendDeckCommand('togglePlay'),
+    },
+    {
+      label: 'Previous Track',
+      click: () => sendDeckCommand('prev'),
+    },
+    {
+      label: 'Next Track',
+      click: () => sendDeckCommand('next'),
+    },
+    { type: 'separator' },
+    {
+      label: 'Open Party / TV Cast Stage',
+      click: () => shell.openExternal(`${APP_URL}/tv`),
+    },
+    {
+      label: 'Open Data Folder',
+      click: () => shell.openPath(resolveDataDir()),
+    },
+    { type: 'separator' },
+    {
+      label: 'Quit LyricStage',
+      click: () => {
+        allowWindowCloseQuit = true;
+        app.quit();
+      },
+    }
+  );
+  tray.setContextMenu(Menu.buildFromTemplate(items));
+}
+
 function createSystemTray() {
   if (tray) return;
   try {
@@ -251,43 +341,7 @@ function createSystemTray() {
     }
     tray = new Tray(img);
     tray.setToolTip('LyricStage — Karaoke & Lyric Studio');
-    const trayMenu = Menu.buildFromTemplate([
-      {
-        label: 'Show / Focus LyricStage',
-        click: () => focusMainWindow(),
-      },
-      { type: 'separator' },
-      {
-        label: 'Play / Pause',
-        click: () => sendDeckCommand('togglePlay'),
-      },
-      {
-        label: 'Previous Track',
-        click: () => sendDeckCommand('prev'),
-      },
-      {
-        label: 'Next Track',
-        click: () => sendDeckCommand('next'),
-      },
-      { type: 'separator' },
-      {
-        label: 'Open Party / TV Cast Stage',
-        click: () => shell.openExternal(`${APP_URL}/tv`),
-      },
-      {
-        label: 'Open Data Folder',
-        click: () => shell.openPath(resolveDataDir()),
-      },
-      { type: 'separator' },
-      {
-        label: 'Quit LyricStage',
-        click: () => {
-          isQuitting = false;
-          app.quit();
-        },
-      },
-    ]);
-    tray.setContextMenu(trayMenu);
+    refreshTrayMenu();
     tray.on('click', () => {
       if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized()) {
         mainWindow.focus();
@@ -297,21 +351,6 @@ function createSystemTray() {
     });
   } catch {
     // Tray is optional on headless environments
-  }
-}
-
-function registerGlobalMediaKeys() {
-  const bindings = [
-    ['MediaPlayPause', 'togglePlay'],
-    ['MediaNextTrack', 'next'],
-    ['MediaPreviousTrack', 'prev'],
-  ];
-  for (const [accel, cmd] of bindings) {
-    try {
-      globalShortcut.register(accel, () => sendDeckCommand(cmd));
-    } catch {
-      // Another app may hold the hardware media key; browser MediaSession remains active
-    }
   }
 }
 
@@ -372,7 +411,6 @@ app.whenReady().then(async () => {
     await ensureEmbeddedServer();
     createMainWindow();
     createSystemTray();
-    registerGlobalMediaKeys();
   } catch (err) {
     dialog.showErrorBox(
       'LyricStage Startup Error',
@@ -391,6 +429,7 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', async (event) => {
+  allowWindowCloseQuit = true;
   if (isQuitting) return;
   if (serverHandle && typeof serverHandle.gracefulShutdown === 'function') {
     event.preventDefault();
@@ -408,9 +447,6 @@ app.on('before-quit', async (event) => {
 });
 
 app.on('will-quit', () => {
-  try {
-    globalShortcut.unregisterAll();
-  } catch {}
   try {
     tray?.destroy();
     tray = null;

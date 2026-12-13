@@ -100,7 +100,7 @@ async function init() {
     sendBtn.textContent =
       currentTrack.kind === 'suno'
         ? 'Download MP3, AI-Sync & Send'
-        : 'Send Clean Video + Real Subtitles';
+        : 'Download Audio, Lyrics & Send';
   } else {
     trackKind.textContent = 'No Supported Page';
     trackTitle.textContent = 'Open a YouTube video or Suno song page to send it directly.';

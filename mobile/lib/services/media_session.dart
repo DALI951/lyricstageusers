@@ -147,6 +147,25 @@ class LyricStageAudioHandler extends BaseAudioHandler with SeekHandler {
   }
 
   @override
+  Future<void> onTaskRemoved() async {
+    // Keep background playback alive even when the user removes LyricStage from
+    // the Android Recents panel. Re-publish active state so the media card stays
+    // responsive on Samsung/Xiaomi/Pixel panels.
+    if (player.playing || playbackState.valueOrNull?.playing == true) {
+      pushState(playing: true);
+    }
+  }
+
+  @override
+  Future<void> onNotificationDeleted() async {
+    // Only stop when the user explicitly dismisses the playback notification
+    // while not playing.
+    if (!player.playing && playbackState.valueOrNull?.playing != true) {
+      await stop();
+    }
+  }
+
+  @override
   Future<void> stop() async {
     await onPauseRequested?.call();
     await player.stop();

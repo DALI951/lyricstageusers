@@ -37,19 +37,25 @@ class _SyncSettingsScreenState extends State<SyncSettingsScreen> {
   String? _banner;
   bool _bannerOk = true;
   AppUpdateInfo? _upd;
+  UpdateDownloadState _updState = const UpdateDownloadState();
   bool _checkingUpd = false;
-  bool _installingUpd = false;
-  double _updProgress = 0;
-  String _updLabel = '';
-  String? _downloadedApkPath;
   String _ytDlpVersion = '';
   bool _updatingYtDlp = false;
+
+  void _onUpdateState(Map<String, dynamic> raw) {
+    if (!mounted) return;
+    setState(() => _updState = UpdateDownloadState.fromMap(raw));
+  }
 
   @override
   void initState() {
     super.initState();
+    PhoneMediaBridge.addUpdateDownloadListener(_onUpdateState);
     PhoneMediaBridge.ytDlpVersion().then((v) {
       if (mounted && v.isNotEmpty) setState(() => _ytDlpVersion = v);
+    });
+    UpdaterService.getCurrentDownloadState().then((st) {
+      if (mounted) setState(() => _updState = st);
     });
     _lanUrlCtrl = TextEditingController(
       text: widget.sync.pcLanUrl.isNotEmpty ? widget.sync.pcLanUrl : '',
@@ -67,6 +73,7 @@ class _SyncSettingsScreenState extends State<SyncSettingsScreen> {
 
   @override
   void dispose() {
+    PhoneMediaBridge.removeUpdateDownloadListener(_onUpdateState);
     _lanUrlCtrl.dispose();
     _codeCtrl.dispose();
     _setupCodeCtrl.dispose();
@@ -945,10 +952,8 @@ class _SyncSettingsScreenState extends State<SyncSettingsScreen> {
                   ),
                   const SizedBox(height: 6),
                   const Text(
-                    'The notification / lock-screen card has Previous · Play-Pause · Next. '
-                    'If it ever disappears, or songs stop while the screen is off, open '
-                    'Samsung Settings → Battery → Background usage limits and make sure '
-                    'LyricStage is NOT in “Sleeping apps” (put it under “Never sleeping apps”).',
+                    'Playback keeps running even with the screen off or when you swipe LyricStage away from Recents, with Previous · Play-Pause · Next controls on your lock screen. '
+                    'On Samsung/Xiaomi phones, tap below (or put LyricStage in “Never sleeping apps”) so the OS never freezes background playback.',
                     style: TextStyle(fontSize: 11.5, color: Color(0xBBFFE0F0)),
                   ),
                   const SizedBox(height: 8),
@@ -960,7 +965,7 @@ class _SyncSettingsScreenState extends State<SyncSettingsScreen> {
                 ],
               ),
             ),
-            // 4) Self-Updater (In-App APK Download + SHA-256 Verify + Native Installer)
+            // 4) Self-Updater (Automatic Resumable Background APK Download + SHA-256 Verify + Native Installer)
             _card(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -976,26 +981,34 @@ class _SyncSettingsScreenState extends State<SyncSettingsScreen> {
                               style: TextStyle(fontWeight: FontWeight.w800),
                             ),
                             Text(
-                              'In-app APK updater (SHA-256 verified · GitHub Releases)',
+                              'Auto-downloads in background · resumes if Wi-Fi changes',
                               style: TextStyle(fontSize: 11.5, color: Color(0x99FFE0F0)),
                             ),
                           ],
                         ),
                       ),
                       OutlinedButton(
-                        onPressed: (_checkingUpd || _installingUpd)
+                        onPressed: (_checkingUpd || _updState.isActive)
                             ? null
                             : () async {
-                                setState(() {
-                                  _checkingUpd = true;
-                                  _downloadedApkPath = null;
-                                });
+                                setState(() => _checkingUpd = true);
                                 try {
-                                  final info = await UpdaterService.checkLatest();
-                                  setState(() => _upd = info);
-                                  _msg(info.hasUpdate
-                                      ? 'Update available: ${info.latestTag}!'
-                                      : 'You are on the latest release (${info.latestTag}).');
+                                  final res = await UpdaterService.checkAndAutoDownload();
+                                  if (mounted) {
+                                    setState(() {
+                                      _upd = res.info;
+                                      _updState = res.state;
+                                    });
+                                  }
+                                  if (res.state.isReady) {
+                                    _msg('Update ${res.state.tag} is already downloaded & ready — tap Install Update!');
+                                  } else if (res.info?.hasUpdate == true) {
+                                    _msg('Found ${res.info!.latestTag} — downloading automatically in the background (resumes across Wi-Fi switches)!');
+                                  } else if (res.info != null) {
+                                    _msg('You are on the latest release (${res.info!.latestTag}).');
+                                  } else {
+                                    _msg('Could not reach GitHub Releases right now.', ok: false);
+                                  }
                                 } catch (e) {
                                   _msg('Update check failed: $e', ok: false);
                                 } finally {
@@ -1006,16 +1019,18 @@ class _SyncSettingsScreenState extends State<SyncSettingsScreen> {
                       ),
                     ],
                   ),
-                  if (_upd?.hasUpdate == true) ...[
+                  if (_updState.isReady || _updState.isActive || _upd?.hasUpdate == true) ...[
                     const SizedBox(height: 10),
-                    if (_installingUpd) ...[
+                    if (_updState.isActive) ...[
                       Text(
-                        _updLabel.isNotEmpty ? _updLabel : 'Downloading update…',
+                        _updState.label.isNotEmpty
+                            ? _updState.label
+                            : 'Downloading ${_updState.tag} in background…',
                         style: const TextStyle(fontSize: 12, color: Color(0xDDFFE0F0)),
                       ),
                       const SizedBox(height: 6),
                       LinearProgressIndicator(
-                        value: _updProgress > 0 ? _updProgress : null,
+                        value: _updState.progress > 0 ? _updState.progress : null,
                         minHeight: 5,
                         borderRadius: BorderRadius.circular(4),
                       ),
@@ -1025,66 +1040,61 @@ class _SyncSettingsScreenState extends State<SyncSettingsScreen> {
                           Expanded(
                             child: FilledButton.icon(
                               onPressed: () async {
-                                setState(() {
-                                  _installingUpd = true;
-                                  _updProgress = 0.02;
-                                  _updLabel = 'Preparing ${_upd!.latestTag}…';
-                                });
                                 try {
-                                  if (_downloadedApkPath != null) {
-                                    final st = await PhoneMediaBridge.installApk(
-                                        _downloadedApkPath!);
+                                  if (_updState.isReady) {
+                                    final st = await PhoneMediaBridge.installApk(_updState.apkPath);
                                     _msg(st == 'needs_permission'
-                                        ? 'Allow "Install unknown apps" for LyricStage in Settings, then tap Install again.'
-                                        : 'Android installer launched for ${_upd!.latestTag}!');
-                                  } else {
-                                    final res = await UpdaterService.downloadAndInstall(
-                                      _upd!,
-                                      onProgress: (p, label) {
-                                        if (mounted) {
-                                          setState(() {
-                                            _updProgress = p;
-                                            _updLabel = label;
-                                          });
-                                        }
-                                      },
-                                    );
-                                    _downloadedApkPath = res.apkPath;
-                                    _msg(res.status == 'needs_permission'
-                                        ? 'Enable "Install unknown apps" for LyricStage, then tap Install ${_upd!.latestTag} again.'
-                                        : 'Installer launched (${_upd!.latestTag}${res.verifiedSha256 ? ' · SHA-256 ✓' : ''})!');
+                                        ? 'Allow "Install unknown apps" for LyricStage in Settings, then tap Install Update again.'
+                                        : 'Android installer launched for ${_updState.tag}${_updState.verifiedSha256 ? ' · SHA-256 ✓' : ''}!');
+                                  } else if (_upd != null) {
+                                    final nextSt = await UpdaterService.startBackgroundDownload(_upd!);
+                                    if (mounted) setState(() => _updState = nextSt);
+                                    _msg('Downloading ${_upd!.latestTag} in background — you can leave the app, we will notify you when ready!');
                                   }
                                 } catch (e) {
                                   _msg(
-                                    'In-app install failed: ${e.toString().replaceFirst('Exception: ', '')}. Try "Browser" fallback.',
+                                    'Update error: ${e.toString().replaceFirst('Exception: ', '')}',
                                     ok: false,
                                   );
-                                } finally {
-                                  if (mounted) setState(() => _installingUpd = false);
                                 }
                               },
-                              icon: const Icon(Icons.system_update_rounded, size: 17),
-                              label: Text(_downloadedApkPath != null
-                                  ? 'Install ${_upd!.latestTag}'
-                                  : 'Download & Install ${_upd!.latestTag}'),
+                              style: _updState.isReady
+                                  ? FilledButton.styleFrom(
+                                      backgroundColor: const Color(0xFF34D399),
+                                      foregroundColor: Colors.black,
+                                    )
+                                  : null,
+                              icon: Icon(
+                                _updState.isReady
+                                    ? Icons.install_mobile_rounded
+                                    : Icons.system_update_rounded,
+                                size: 17,
+                              ),
+                              label: Text(_updState.isReady
+                                  ? 'Install Update ${_updState.tag}'
+                                  : 'Download ${_upd?.latestTag ?? _updState.tag}'),
                             ),
                           ),
-                          const SizedBox(width: 8),
-                          OutlinedButton(
-                            onPressed: () async {
-                              final target = _upd!.apkUrl.isNotEmpty
-                                  ? _upd!.apkUrl
-                                  : _upd!.releaseUrl;
-                              final ok = await launchUrl(
-                                Uri.parse(target),
-                                mode: LaunchMode.externalApplication,
-                              );
-                              if (!ok) {
-                                _msg('Could not open browser for $target', ok: false);
-                              }
-                            },
-                            child: const Text('Browser'),
-                          ),
+                          if (_upd != null) ...[
+                            const SizedBox(width: 8),
+                            OutlinedButton(
+                              onPressed: () async {
+                                final target = _upd!.apkUrl.isNotEmpty
+                                    ? _upd!.apkUrl
+                                    : _upd!.releaseUrl;
+                                final u = Uri.tryParse(target);
+                                final ok = u != null &&
+                                    await launchUrl(
+                                      u,
+                                      mode: LaunchMode.externalApplication,
+                                    );
+                                if (!ok) {
+                                  _msg('Could not open browser for $target', ok: false);
+                                }
+                              },
+                              child: const Text('Browser'),
+                            ),
+                          ],
                         ],
                       ),
                   ],

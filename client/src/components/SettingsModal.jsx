@@ -554,7 +554,7 @@ export default function SettingsModal({ open, settings, updateInfo, onClose, onS
       <div className="modal-card modal-wide" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
         <div className="modal-head">
           <div>
-            <h2>Settings · LyricStage</h2>
+            <h2>Settings · LyricStage{updateInfo?.currentVersion ? ` v${updateInfo.currentVersion}` : ''}</h2>
             <p className="modal-sub">BYOK Gemini engine, encrypted account links, Google Drive, GitHub sync, Music folder &amp; updates</p>
           </div>
           <button type="button" className="icon-btn" onClick={onClose}>
@@ -891,11 +891,21 @@ export default function SettingsModal({ open, settings, updateInfo, onClose, onS
                   <button
                     type="button"
                     className="btn-accent btn-xs"
-                    disabled={installingUpd}
+                    disabled={installingUpd || updateInfo?.downloadState?.status === 'downloading'}
                     onClick={handleInstallUpdate}
                   >
-                    {installingUpd ? <Loader2 size={12} className="spin" /> : <Download size={12} />}
-                    {installingUpd ? 'Installing…' : `Install ${updateInfo.latestTag}`}
+                    {installingUpd || updateInfo?.downloadState?.status === 'downloading' ? (
+                      <Loader2 size={12} className="spin" />
+                    ) : (
+                      <Download size={12} />
+                    )}
+                    {installingUpd
+                      ? 'Launching Installer…'
+                      : updateInfo?.downloadState?.status === 'ready'
+                        ? `Install Update ${updateInfo.latestTag} (Ready)`
+                        : updateInfo?.downloadState?.status === 'downloading'
+                          ? `Downloading ${Math.round((updateInfo.downloadState.progress || 0) * 100)}%`
+                          : `Install ${updateInfo.latestTag}`}
                   </button>
                 )}
                 {updateInfo?.hasUpdate && (
@@ -904,12 +914,17 @@ export default function SettingsModal({ open, settings, updateInfo, onClose, onS
                     target="_blank"
                     rel="noreferrer"
                     className={updateInfo?.canSelfInstall ? 'btn-ghost btn-xs' : 'btn-accent btn-xs'}
-                    title={updateInfo.assetName || 'Download Windows portable ZIP'}
+                    title={updateInfo.assetName || 'Download Windows release'}
                   >
-                    ZIP {updateInfo.latestTag} <ExternalLink size={11} />
+                    Download {updateInfo.latestTag} <ExternalLink size={11} />
                   </a>
                 )}
               </div>
+              {updateInfo?.downloadState?.label && (
+                <p className="studio-hint" style={{ margin: '6px 0 0', fontSize: 11, color: updateInfo.downloadState.status === 'ready' ? '#6ee7b7' : undefined }}>
+                  {updateInfo.downloadState.label}
+                </p>
+              )}
               {updateInfo?.assetName && (
                 <p className="studio-hint" style={{ margin: '6px 0 0', fontSize: 11 }}>
                   Package: <code>{updateInfo.assetName}</code>
@@ -1060,7 +1075,7 @@ export default function SettingsModal({ open, settings, updateInfo, onClose, onS
               {lanLoaded && lanActive
                 ? <> If your phone times out on a Public Wi-Fi network, run <code>Allow Windows Firewall (LAN Sync).bat</code> once (allows TCP {activePort} &amp; UDP {discPort}).</>
                 : lanLoaded
-                  ? <> LAN mode is disabled (<code>LYRICSTAGE_LAN=0</code>). Restart without it so your phone can connect.</>
+                  ? <> Local Wi-Fi sync is currently disabled in this session. Restart LyricStage normally so your phone can connect.</>
                   : null}
             </p>
             {ifaceList.length > 0 && (

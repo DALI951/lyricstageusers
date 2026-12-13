@@ -93,7 +93,7 @@ async function checkServer(overrideUrl) {
     return {
       ok: false,
       serverUrl: base,
-      error: 'LyricStage is not running on PC. Launch "Launch LyricStage.bat" first.',
+      error: 'LyricStage is not running on PC. Open LyricStage first.',
     };
   }
 }
@@ -198,7 +198,8 @@ async function getRemoteState(overrideUrl) {
   try {
     const res = await fetch(`${base}/api/remote/state`, { signal: AbortSignal.timeout(2500) });
     if (!res.ok) return { ok: false };
-    return await res.json();
+    const data = await res.json();
+    return { ok: true, ...data };
   } catch {
     return { ok: false };
   }

@@ -131,7 +131,7 @@ export default function TvCastModal({ open, onClose, onNotify = null }) {
 
           {!info?.lanEnabled && (
             <p className="studio-err" style={{ marginTop: 8 }}>
-              LAN mode is currently disabled (`LYRICSTAGE_LAN=0`). Start normally to allow Wi-Fi TVs to connect.
+              Local Wi-Fi sharing is currently disabled in this session. Restart LyricStage normally to allow TVs and phones on your Wi-Fi to connect.
             </p>
           )}
         </div>

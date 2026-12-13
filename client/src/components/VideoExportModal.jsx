@@ -186,7 +186,11 @@ export default function VideoExportModal({
                   <select
                     value={track}
                     disabled={rendering}
-                    onChange={(e) => setTrack(e.target.value)}
+                    onChange={(e) => {
+                      const nextTrack = e.target.value;
+                      setTrack(nextTrack);
+                      if (secondary === nextTrack) setSecondary('none');
+                    }}
                     className="select-input"
                   >
                     {availableTracks.map((k) => (

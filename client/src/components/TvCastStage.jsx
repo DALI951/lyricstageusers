@@ -134,7 +134,7 @@ export default function TvCastStage() {
         // ignore
       }
     });
-    es.addEventListener('library_synced', () => {
+    es.addEventListener('library_changed', () => {
       if (loadedSongIdRef.current) {
         api
           .getSong(loadedSongIdRef.current)

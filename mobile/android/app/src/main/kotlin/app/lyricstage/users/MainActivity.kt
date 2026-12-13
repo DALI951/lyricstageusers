@@ -39,6 +39,11 @@ class MainActivity : AudioServiceActivity() {
     @Volatile private var ytDlpAutoUpdatedSession = false
     private val ytDlpLock = Any()
 
+    // CRITICAL: Keep the shared AudioService FlutterEngine alive when the user
+    // swipes LyricStage away from Android Recents so playback & background
+    // updates continue uninterrupted!
+    override fun shouldDestroyEngineWithHost(): Boolean = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         extractSharedText(intent)?.let { pendingSharedText = it }
@@ -75,6 +80,14 @@ class MainActivity : AudioServiceActivity() {
         super.configureFlutterEngine(flutterEngine)
         val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
         mediaChannel = ch
+        UpdateDownloadService.onStateChanged = { state ->
+            runOnUiThread {
+                try {
+                    mediaChannel?.invokeMethod("onUpdateDownloadState", state)
+                } catch (_: Exception) {
+                }
+            }
+        }
         ch.setMethodCallHandler { call, result ->
                 when (call.method) {
                     "scanAudioFiles" -> {
@@ -131,6 +144,48 @@ class MainActivity : AudioServiceActivity() {
                         } catch (e: Exception) {
                             result.error("INSTALL_ERROR", e.message, null)
                         }
+                    }
+                    "startBackgroundUpdateDownload" -> {
+                        val tag = call.argument<String>("tag") ?: ""
+                        val apkUrl = call.argument<String>("apkUrl") ?: ""
+                        val apkName = call.argument<String>("apkName") ?: ""
+                        val apkSizeBytes = (call.argument<Number>("apkSizeBytes")?.toLong()) ?: 0L
+                        val checksumUrl = call.argument<String>("checksumUrl") ?: ""
+                        val releaseUrl = call.argument<String>("releaseUrl") ?: ""
+                        try {
+                            val svcIntent = Intent(this, UpdateDownloadService::class.java).apply {
+                                putExtra(UpdateDownloadService.EXTRA_TAG, tag)
+                                putExtra(UpdateDownloadService.EXTRA_APK_URL, apkUrl)
+                                putExtra(UpdateDownloadService.EXTRA_APK_NAME, apkName)
+                                putExtra(UpdateDownloadService.EXTRA_APK_SIZE, apkSizeBytes)
+                                putExtra(UpdateDownloadService.EXTRA_CHECKSUM_URL, checksumUrl)
+                                putExtra(UpdateDownloadService.EXTRA_RELEASE_URL, releaseUrl)
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                startForegroundService(svcIntent)
+                            } else {
+                                startService(svcIntent)
+                            }
+                            result.success(UpdateDownloadService.getCurrentState(applicationContext))
+                        } catch (e: Exception) {
+                            result.error("UPDATE_SVC_ERROR", e.message, null)
+                        }
+                    }
+                    "getUpdateDownloadState" -> {
+                        result.success(UpdateDownloadService.getCurrentState(applicationContext))
+                    }
+                    "showUpdateReadyNotification" -> {
+                        val tag = call.argument<String>("tag") ?: ""
+                        val apkPath = call.argument<String>("apkPath") ?: ""
+                        val verified = call.argument<Boolean>("verifiedSha256") ?: false
+                        if (tag.isNotEmpty() && apkPath.isNotEmpty()) {
+                            UpdateDownloadService.postReadyNotification(applicationContext, tag, apkPath, verified)
+                        }
+                        result.success(true)
+                    }
+                    "clearReadyUpdate" -> {
+                        UpdateDownloadService.clearReadyUpdate(applicationContext)
+                        result.success(true)
                     }
                     "copyContentUriToFile" -> {
                         val uriStr = call.argument<String>("contentUri") ?: ""

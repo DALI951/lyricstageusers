@@ -488,7 +488,7 @@ export default function AddSongModal({
                       <CheckCircle2 size={13} />
                       {sunoPreview.remoteAudioUrl && !sunoPreview.audioProtected
                         ? 'Direct audio found'
-                        : 'Official Suno player (drop MP3 for AI sync)'}
+                        : 'Protected stream (attach MP3 after import if needed)'}
                     </span>
                     <span className={sunoPreview.lineCount > 0 ? 'chk-ok' : 'chk-warn'}>
                       <CheckCircle2 size={13} />
@@ -649,7 +649,7 @@ export default function AddSongModal({
                   checked={ytImportCaptions}
                   onChange={(e) => setYtImportCaptions(e.target.checked)}
                 />
-                <span>Import captions into side Karaoke lyrics panel (video itself stays subtitle-free)</span>
+                <span>Import YouTube captions into the Karaoke lyrics panel</span>
               </label>
               <label className="checkbox-label">
                 <input
@@ -682,7 +682,7 @@ export default function AddSongModal({
                     Importing YouTube…
                   </>
                 ) : (
-                  'Download Audio & Cover'
+                  'Import YouTube Song'
                 )}
               </button>
             </div>

@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
   CLIENT_DIST_DIR,
+  DATA_DIR,
   DEFAULT_PORT,
   ROOT_DIR,
   ensureDataDirs,
@@ -95,6 +96,12 @@ import {
 } from './lib/music-folder.js';
 import { parseSubtitleAuto } from './lib/subtitle-io.js';
 import { resolveLocalTrackLyrics } from './lib/local-lyrics.js';
+import {
+  computeFileSha256,
+  downloadFileResumable,
+  readReadyUpdate,
+  saveReadyUpdate,
+} from './lib/update-downloader.js';
 import {
   detectStemEngine,
   getStemJob,
@@ -518,16 +525,199 @@ async function fetchLatestGitHubRelease() {
   return { status: 200, release: await r.json() };
 }
 
+const UPDATES_DIR = path.join(DATA_DIR, 'updates');
+let _updateDownloadState = { status: 'idle' };
+let _updateDownloadPromise = null;
+
+function getEffectiveUpdateDownloadState() {
+  if (
+    _updateDownloadState.status === 'downloading' ||
+    _updateDownloadState.status === 'waiting_network' ||
+    _updateDownloadState.status === 'verifying'
+  ) {
+    return _updateDownloadState;
+  }
+  const ready = readReadyUpdate(UPDATES_DIR, APP_VERSION);
+  if (ready) return ready;
+  return _updateDownloadState.status === 'ready' ? { status: 'idle' } : _updateDownloadState;
+}
+
+function publishPcUpdateState(next) {
+  _updateDownloadState = { ...next, ts: Date.now() };
+  broadcastSse('update_progress', _updateDownloadState);
+}
+
+async function verifyAssetSha256(filePath, checksumUrl, assetName) {
+  if (!checksumUrl || !assetName) return { verified: false, mismatch: false };
+  try {
+    const sr = await fetch(checksumUrl, {
+      redirect: 'follow',
+      headers: { 'User-Agent': `LyricStage-Updater/${APP_VERSION}` },
+      signal: AbortSignal.timeout(15000),
+    }).catch(() => null);
+    if (!sr?.ok) return { verified: false, mismatch: false };
+    const txt = await sr.text();
+    const line = txt
+      .split(/\r?\n/)
+      .find((l) => l.trim().endsWith(` ${assetName}`) || l.trim().endsWith(`*${assetName}`));
+    if (!line) return { verified: false, mismatch: false };
+    const expected = line.trim().split(/\s+/)[0].toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(expected)) return { verified: false, mismatch: false };
+    const actual = await computeFileSha256(filePath);
+    if (expected !== actual) return { verified: false, mismatch: true };
+    return { verified: true, mismatch: false };
+  } catch {
+    return { verified: false, mismatch: false };
+  }
+}
+
+function startBackgroundPcUpdateDownload(info) {
+  if (
+    !info?.hasUpdate ||
+    !info?.canSelfInstall ||
+    !info?.downloadUrl ||
+    !info?.assetName
+  ) {
+    return null;
+  }
+  const existingReady = readReadyUpdate(UPDATES_DIR, APP_VERSION);
+  if (existingReady && compareSemver(existingReady.tag, info.latestTag) >= 0) {
+    publishPcUpdateState(existingReady);
+    try {
+      globalThis.__lyricstageOnUpdateReady?.(existingReady);
+    } catch {
+      // ignore
+    }
+    return Promise.resolve(existingReady);
+  }
+  if (_updateDownloadPromise && _updateDownloadState.tag === info.latestTag) {
+    return _updateDownloadPromise;
+  }
+
+  const destPath = path.join(UPDATES_DIR, path.basename(info.assetName));
+  _updateDownloadPromise = (async () => {
+    try {
+      publishPcUpdateState({
+        status: 'downloading',
+        tag: info.latestTag,
+        assetName: info.assetName,
+        progress: 0.02,
+        bytesDownloaded: 0,
+        totalBytes: info.assetSizeBytes || 0,
+        label: `Downloading ${info.latestTag} in background…`,
+      });
+      const dl = await downloadFileResumable({
+        url: info.downloadUrl,
+        destPath,
+        expectedSize: info.assetSizeBytes || 0,
+        userAgent: `LyricStage-Updater/${APP_VERSION}`,
+        maxAttempts: 18,
+        onProgress: (p) => {
+          const pct = Math.round((p.progress || 0) * 100);
+          const mb = ((p.bytesDownloaded || 0) / (1024 * 1024)).toFixed(1);
+          const label =
+            p.status === 'waiting_network'
+              ? `Network changed — saved ${pct}% (${mb} MB), resuming ${info.latestTag}…`
+              : `Downloading ${info.latestTag} · ${pct}% (${mb} MB)`;
+          publishPcUpdateState({
+            status: p.status,
+            tag: info.latestTag,
+            assetName: info.assetName,
+            progress: p.progress || 0,
+            bytesDownloaded: p.bytesDownloaded || 0,
+            totalBytes: p.totalBytes || info.assetSizeBytes || 0,
+            label,
+          });
+        },
+      });
+      publishPcUpdateState({
+        status: 'verifying',
+        tag: info.latestTag,
+        assetName: info.assetName,
+        progress: 0.98,
+        bytesDownloaded: dl.sizeBytes,
+        totalBytes: dl.sizeBytes,
+        label: `Verifying ${info.latestTag} checksum…`,
+      });
+      const chk = await verifyAssetSha256(dl.filePath, info.checksumUrl, info.assetName);
+      if (chk.mismatch) {
+        try {
+          fs.unlinkSync(dl.filePath);
+        } catch {
+          // ignore
+        }
+        publishPcUpdateState({
+          status: 'error',
+          tag: info.latestTag,
+          label: 'SHA-256 verification failed — aborted safely.',
+          error: 'SHA-256 mismatch',
+        });
+        return null;
+      }
+      const readyMeta = {
+        status: 'ready',
+        tag: info.latestTag,
+        assetName: info.assetName,
+        assetKind: info.assetKind || 'setup-exe',
+        filePath: dl.filePath,
+        verifiedSha256: chk.verified,
+        bytesDownloaded: dl.sizeBytes,
+        totalBytes: dl.sizeBytes,
+        progress: 1,
+        label: `Update ${info.latestTag} downloaded & ready — click Install Update`,
+        releaseUrl: info.releaseUrl || '',
+      };
+      saveReadyUpdate(UPDATES_DIR, readyMeta);
+      publishPcUpdateState(readyMeta);
+      try {
+        globalThis.__lyricstageOnUpdateReady?.(readyMeta);
+      } catch {
+        // ignore
+      }
+      return readyMeta;
+    } catch (err) {
+      publishPcUpdateState({
+        status: 'error',
+        tag: info.latestTag,
+        label: `Download paused (${err?.message || 'network'}) — click Install to resume`,
+        error: err?.message || 'Download interrupted',
+      });
+      return null;
+    } finally {
+      _updateDownloadPromise = null;
+    }
+  })();
+
+  return _updateDownloadPromise;
+}
+
+app.get('/api/update/status', (_req, res) => {
+  res.json({ ok: true, state: getEffectiveUpdateDownloadState() });
+});
+
 app.get('/api/update/check', async (req, res) => {
   const force = req.query.force === '1';
+  const dlState = getEffectiveUpdateDownloadState();
   if (!force && _updateCache.data && Date.now() - _updateCache.at < 30 * 60 * 1000) {
-    return res.json(_updateCache.data);
+    return res.json({ ..._updateCache.data, downloadState: dlState });
   }
   try {
     const { status, release: j } = await fetchLatestGitHubRelease();
     if (status === 404 || !j) {
       if (status !== 404) {
-        return res.status(502).json({ ok: false, error: `GitHub returned HTTP ${status}` });
+        if (dlState.status === 'ready') {
+          return res.json({
+            ok: true,
+            currentVersion: APP_VERSION,
+            latestTag: dlState.tag,
+            hasUpdate: true,
+            canSelfInstall: process.platform === 'win32' && !fs.existsSync(path.join(ROOT_DIR, '.git')),
+            assetName: dlState.assetName,
+            releaseUrl: dlState.releaseUrl || `https://github.com/${GITHUB_REPO}/releases`,
+            downloadState: dlState,
+          });
+        }
+        return res.status(502).json({ ok: false, error: `GitHub returned HTTP ${status}`, downloadState: dlState });
       }
       const data = {
         ok: true,
@@ -541,7 +731,7 @@ app.get('/api/update/check', async (req, res) => {
         notes: '',
       };
       _updateCache = { at: Date.now(), data };
-      return res.json(data);
+      return res.json({ ...data, downloadState: dlState });
     }
     const tag = String(j.tag_name || `v${APP_VERSION}`);
     const assets = Array.isArray(j.assets) ? j.assets : [];
@@ -571,20 +761,36 @@ app.get('/api/update/check', async (req, res) => {
       notes: String(j.body || '').slice(0, 1500),
     };
     _updateCache = { at: Date.now(), data };
-    return res.json(data);
+    if (data.hasUpdate && data.canSelfInstall) {
+      startBackgroundPcUpdateDownload(data);
+    }
+    return res.json({ ...data, downloadState: getEffectiveUpdateDownloadState() });
   } catch (err) {
+    if (dlState.status === 'ready') {
+      return res.json({
+        ok: true,
+        currentVersion: APP_VERSION,
+        latestTag: dlState.tag,
+        hasUpdate: true,
+        canSelfInstall: process.platform === 'win32' && !fs.existsSync(path.join(ROOT_DIR, '.git')),
+        assetName: dlState.assetName,
+        releaseUrl: dlState.releaseUrl || `https://github.com/${GITHUB_REPO}/releases`,
+        downloadState: dlState,
+      });
+    }
     return res.json({
       ok: false,
       currentVersion: APP_VERSION,
       latestTag: `v${APP_VERSION}`,
       hasUpdate: false,
       error: err?.message || 'Could not reach GitHub.',
+      downloadState: dlState,
     });
   }
 });
 
-// One-click Windows self-updater (verifies SHA-256 & preserves data in %APPDATA%\LyricStage).
-// Supports: Setup .exe (runs installer; our NSIS hook removes old version, keeps user data) and legacy portable ZIP.
+// One-click Windows self-updater (resumable HTTP Range download, SHA-256 verify, preserves %APPDATA%\LyricStage).
+// If the installer was already downloaded in the background, launches immediately!
 app.post('/api/update/install', requireLocalOnly, async (req, res) => {
   res.locals.skipAutoSync = true;
   if (process.platform !== 'win32') {
@@ -596,76 +802,84 @@ app.post('/api/update/install', requireLocalOnly, async (req, res) => {
     });
   }
   try {
-    const { status, release: j } = await fetchLatestGitHubRelease();
-    if (status !== 200 || !j) {
-      return res.status(502).json({ error: `Could not fetch release info (HTTP ${status}).` });
-    }
-    const tag = String(j.tag_name || `v${APP_VERSION}`);
-    const force = Boolean(req.body?.force);
-    if (!force && compareSemver(tag, APP_VERSION) <= 0) {
-      return res.json({ ok: true, alreadyLatest: true, message: `Already running latest release (${tag}).` });
-    }
-    const assets = Array.isArray(j.assets) ? j.assets : [];
     const runtime = detectWindowsRuntime();
-    const winPick = pickWindowsReleaseAsset(assets, runtime);
-    const winAsset = winPick.asset;
-    if (!winAsset?.browser_download_url) {
-      return res.status(404).json({ error: `Release ${tag} has no Windows install asset. Open the release page to download manually.`, releaseUrl: j.html_url || `https://github.com/${GITHUB_REPO}/releases` });
+    const force = Boolean(req.body?.force);
+    const cachedReady = !force ? readReadyUpdate(UPDATES_DIR, APP_VERSION) : null;
+
+    let tag = cachedReady?.tag || '';
+    let winAsset = null;
+    let winPickKind = cachedReady?.assetKind || 'setup-exe';
+    let downloadPath = cachedReady?.filePath || '';
+    let verifiedSha256 = Boolean(cachedReady?.verifiedSha256);
+    let releaseUrl = cachedReady?.releaseUrl || `https://github.com/${GITHUB_REPO}/releases`;
+
+    if (!cachedReady || !fs.existsSync(cachedReady.filePath)) {
+      const { status, release: j } = await fetchLatestGitHubRelease();
+      if (status !== 200 || !j) {
+        return res.status(502).json({ error: `Could not fetch release info (HTTP ${status}).` });
+      }
+      tag = String(j.tag_name || `v${APP_VERSION}`);
+      releaseUrl = j.html_url || releaseUrl;
+      if (!force && compareSemver(tag, APP_VERSION) <= 0) {
+        return res.json({ ok: true, alreadyLatest: true, message: `Already running latest release (${tag}).` });
+      }
+      const assets = Array.isArray(j.assets) ? j.assets : [];
+      const winPick = pickWindowsReleaseAsset(assets, runtime);
+      winAsset = winPick.asset;
+      winPickKind = winPick.kind;
+      if (!winAsset?.browser_download_url) {
+        return res.status(404).json({ error: `Release ${tag} has no Windows install asset. Open the release page to download manually.`, releaseUrl });
+      }
+
+      const isExe = /\.exe$/i.test(String(winAsset.name || ''));
+      downloadPath = path.join(UPDATES_DIR, isExe ? path.basename(String(winAsset.name)) : 'update.zip');
+
+      const dl = await downloadFileResumable({
+        url: winAsset.browser_download_url,
+        destPath: downloadPath,
+        expectedSize: Number(winAsset.size) || 0,
+        userAgent: `LyricStage-Updater/${APP_VERSION}`,
+        maxAttempts: 12,
+        onProgress: (p) => {
+          const pct = Math.round((p.progress || 0) * 100);
+          publishPcUpdateState({
+            status: p.status,
+            tag,
+            assetName: winAsset.name,
+            progress: p.progress || 0,
+            bytesDownloaded: p.bytesDownloaded || 0,
+            totalBytes: p.totalBytes || Number(winAsset.size) || 0,
+            label: p.status === 'waiting_network' ? `Network changed — resuming ${tag} (${pct}%)…` : `Downloading ${tag} · ${pct}%`,
+          });
+        },
+      });
+
+      const sumAsset = assets.find((a) => /^SHA256SUMS\.txt$/i.test(a?.name || ''));
+      const chk = await verifyAssetSha256(dl.filePath, sumAsset?.browser_download_url || '', winAsset.name);
+      if (chk.mismatch) {
+        try { fs.unlinkSync(dl.filePath); } catch {}
+        return res.status(502).json({ error: 'SHA-256 verification failed for update - aborted safely.' });
+      }
+      verifiedSha256 = chk.verified;
+      saveReadyUpdate(UPDATES_DIR, {
+        tag,
+        assetName: winAsset.name,
+        assetKind: winPickKind,
+        filePath: dl.filePath,
+        verifiedSha256,
+        releaseUrl,
+      });
     }
 
-    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lyricstage-upd-'));
-    const isExe = /\.exe$/i.test(String(winAsset.name || ''));
-    const downloadPath = path.join(tmpRoot, isExe ? String(winAsset.name) : 'update.zip');
-    const stageDir = path.join(tmpRoot, 'stage');
+    const assetName = winAsset?.name || cachedReady?.assetName || path.basename(downloadPath);
+    const isExe = /\.exe$/i.test(String(assetName));
+    const stageDir = path.join(os.tmpdir(), `lyricstage-upd-stage-${Date.now()}`);
     fs.mkdirSync(stageDir, { recursive: true });
 
-    const dlRes = await fetch(winAsset.browser_download_url, {
-      redirect: 'follow',
-      headers: { 'User-Agent': `LyricStage-Updater/${APP_VERSION}` },
-      signal: AbortSignal.timeout(300000),
-    });
-    if (!dlRes.ok) {
-      return res.status(502).json({ error: `Could not download ${winAsset.name} (HTTP ${dlRes.status}).`, releaseUrl: j.html_url || '' });
-    }
-    const dlBuf = Buffer.from(await dlRes.arrayBuffer());
-    if (dlBuf.length < 10000) {
-      return res.status(502).json({ error: 'Downloaded update file was unexpectedly small.' });
-    }
-    fs.writeFileSync(downloadPath, dlBuf);
-
-    // Verify SHA-256 against SHA256SUMS.txt when available on the release
-    const sumAsset = assets.find((a) => /^SHA256SUMS\.txt$/i.test(a?.name || ''));
-    let verifiedSha256 = false;
-    if (sumAsset?.browser_download_url) {
-      const sr = await fetch(sumAsset.browser_download_url, {
-        redirect: 'follow',
-        headers: { 'User-Agent': `LyricStage-Updater/${APP_VERSION}` },
-        signal: AbortSignal.timeout(15000),
-      }).catch(() => null);
-      if (sr?.ok) {
-        const txt = await sr.text();
-        const line = txt
-          .split(/\r?\n/)
-          .find((l) => l.trim().endsWith(` ${winAsset.name}`) || l.trim().endsWith(`*${winAsset.name}`));
-        if (line) {
-          const expected = line.trim().split(/\s+/)[0].toLowerCase();
-          const actual = crypto.createHash('sha256').update(dlBuf).digest('hex').toLowerCase();
-          if (/^[0-9a-f]{64}$/.test(expected) && expected !== actual) {
-            fs.rmSync(tmpRoot, { recursive: true, force: true });
-            return res.status(502).json({ error: 'SHA-256 verification failed for update - aborted safely.' });
-          }
-          verifiedSha256 = true;
-        }
-      }
-    }
-
-    if (isExe && winPick.kind === 'portable-exe' && runtime === 'portable') {
-      // Portable build: launching the new exe from %TEMP% left the user's own
-      // LyricStage-Portable.exe on the old version forever. Replace that file
-      // once this process has exited, then start it.
+    if (isExe && winPickKind === 'portable-exe' && runtime === 'portable') {
       const target = String(process.env.PORTABLE_EXECUTABLE_FILE);
       const esc3 = (x) => String(x).replace(/'/g, "''");
-      const psPortable = path.join(tmpRoot, 'apply-portable-update.ps1');
+      const psPortable = path.join(stageDir, 'apply-portable-update.ps1');
       fs.writeFileSync(
         psPortable,
         [
@@ -675,13 +889,12 @@ app.post('/api/update/install', requireLocalOnly, async (req, res) => {
           "  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }",
           "  Start-Sleep -Milliseconds 250",
           "}",
-          // The portable launcher unpacks and runs a child; give it a moment to let go of the file.
           "for ($i = 0; $i -lt 20; $i++) {",
           `  try { Copy-Item -LiteralPath '${esc3(downloadPath)}' -Destination '${esc3(target)}' -Force -ErrorAction Stop; break } catch { Start-Sleep -Milliseconds 500 }`,
           "}",
           `Start-Process -FilePath '${esc3(target)}'`,
           "Start-Sleep -Seconds 3",
-          `Remove-Item -LiteralPath '${esc3(tmpRoot)}' -Recurse -Force`,
+          `Remove-Item -LiteralPath '${esc3(stageDir)}' -Recurse -Force`,
         ].join('\r\n'),
         'utf8'
       );
@@ -693,7 +906,7 @@ app.post('/api/update/install', requireLocalOnly, async (req, res) => {
         ok: true,
         restarting: true,
         latestTag: tag,
-        assetName: winAsset.name,
+        assetName,
         verifiedSha256,
         message: `Updating your portable LyricStage to ${tag} — it will reopen by itself in a few seconds.`,
       });
@@ -704,21 +917,19 @@ app.post('/api/update/install', requireLocalOnly, async (req, res) => {
     }
 
     if (isExe) {
-      // Setup/portable exe: launch it. For Setup exe our NSIS hook uninstalls the old version (keeps %APPDATA%LyricStage data) then installs new.
-      const isSetup = /Setup/i.test(String(winAsset.name || ''));
-      const child = spawn(downloadPath, [], { detached: true, stdio: 'ignore', cwd: tmpRoot });
+      const isSetup = /Setup/i.test(String(assetName));
+      const child = spawn(downloadPath, [], { detached: true, stdio: 'ignore', cwd: path.dirname(downloadPath) });
       child.unref();
       res.json({
         ok: true,
         restarting: isSetup,
         latestTag: tag,
-        assetName: winAsset.name,
+        assetName,
         verifiedSha256,
         message: isSetup
-          ? `Downloaded ${tag} installer (your library/data in %APPDATA%\\LyricStage is preserved). The installer will replace the old version — finish the installer, then reopen LyricStage.`
-          : `Downloaded ${tag} (${winAsset.name}). Launched the new version — you can close this window.`,
+          ? `Launching ${tag} installer (your library & settings are preserved). Finish the installer, then reopen LyricStage.`
+          : `Launched ${tag} (${assetName}) — you can close this window.`,
       });
-      // Give the installer time to start, then quit this app so the installer can replace files.
       setTimeout(() => {
         flushPendingCloudSync().catch(() => {}).finally(() => {
           process.exit(0);
@@ -740,11 +951,11 @@ app.post('/api/update/install', requireLocalOnly, async (req, res) => {
     );
 
     if (!fs.existsSync(path.join(stageDir, 'server', 'index.js'))) {
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
-      return res.status(502).json({ error: 'Update archive is missing server/index.js — aborted safely. Download the installer from the release page instead.', releaseUrl: j.html_url || '' });
+      fs.rmSync(stageDir, { recursive: true, force: true });
+      return res.status(502).json({ error: 'Update archive is missing server/index.js — aborted safely. Download the installer from the release page instead.', releaseUrl });
     }
 
-    const psScript = path.join(tmpRoot, 'apply-update.ps1');
+    const psScript = path.join(stageDir, 'apply-update.ps1');
     const port = Number(process.env.PORT) || DEFAULT_PORT;
     const esc2 = (x) => String(x).replace(/'/g, "''");
     const scriptBody = [
@@ -764,9 +975,9 @@ app.post('/api/update/install', requireLocalOnly, async (req, res) => {
       "    robocopy $srcD $dstD /MIR /R:3 /W:1 /NFL /NDL /NJH /NJS | Out-Null",
       "  }",
       "}",
-      "$srcDist = Join-Path $stage 'client\dist'",
+      "$srcDist = Join-Path $stage 'client\\dist'",
       "if (Test-Path $srcDist) {",
-      "  $dstDist = Join-Path $dest 'client\dist'",
+      "  $dstDist = Join-Path $dest 'client\\dist'",
       "  New-Item -ItemType Directory -Force -Path $dstDist | Out-Null",
       "  robocopy $srcDist $dstDist /MIR /R:3 /W:1 /NFL /NDL /NJH /NJS | Out-Null",
       "}",
@@ -774,9 +985,9 @@ app.post('/api/update/install', requireLocalOnly, async (req, res) => {
       "  Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dest $_.Name) -Force",
       "}",
       `$env:PORT = '${port}'`,
-      `Start-Process -FilePath '${esc2(process.execPath)}' -ArgumentList @((Join-Path $dest 'server\index.js')) -WorkingDirectory $dest -WindowStyle Hidden`,
+      `Start-Process -FilePath '${esc2(process.execPath)}' -ArgumentList @((Join-Path $dest 'server\\index.js')) -WorkingDirectory $dest -WindowStyle Hidden`,
       "Start-Sleep -Seconds 2",
-      `Remove-Item -LiteralPath '${esc2(tmpRoot)}' -Recurse -Force`,
+      `Remove-Item -LiteralPath '${esc2(stageDir)}' -Recurse -Force`,
     ].join('\r\n');
     fs.writeFileSync(psScript, scriptBody, 'utf8');
 
@@ -791,7 +1002,7 @@ app.post('/api/update/install', requireLocalOnly, async (req, res) => {
       ok: true,
       restarting: true,
       latestTag: tag,
-      assetName: winAsset.name,
+      assetName,
       verifiedSha256,
       message: `Installing ${tag} (your data/ folder is preserved). Reloading in a few seconds…`,
     });
@@ -824,7 +1035,7 @@ app.get('/api/remote/stream', (req, res) => {
 });
 
 app.get('/api/remote/state', (_req, res) => {
-  res.json({ state: _latestRemoteState });
+  res.json({ ok: true, state: _latestRemoteState });
 });
 
 app.post('/api/remote/state', (req, res) => {
@@ -1689,7 +1900,7 @@ app.post('/api/library/batch-fetch-lyrics', requireLocalOnly, async (req, res) =
     try {
       const audioPath = song.audioFile ? getMediaFilePath(song.id, song.audioFile) : '';
       const result = await resolveLocalTrackLyrics({
-        audioPath: audioPath && fs.existsSync(audioPath) ? audioPath : '',
+        filePath: audioPath && fs.existsSync(audioPath) ? audioPath : '',
         title: song.title || '',
         artist: song.artist || '',
         durationSec: song.durationSec || 0,
@@ -1716,8 +1927,8 @@ app.post('/api/library/batch-fetch-lyrics', requireLocalOnly, async (req, res) =
   }
 
   if (updatedIds.length > 0) {
-    broadcastEvent('library_changed', { reason: 'batch_lyrics', updated: updatedIds.length });
-    scheduleCloudSync('batch-fetch-lyrics');
+    broadcastSse('library_changed', { reason: 'batch_lyrics', updated: updatedIds.length, ts: Date.now() });
+    scheduleAutoCloudSync(notifyLibrarySynced);
   }
   res.json({ ok: true, checked, matched, synced, updatedIds });
 });
@@ -3817,6 +4028,47 @@ export function startServer(port = DEFAULT_PORT, options = {}) {
       { hydrateYouTubeAudio: true, preferMp3: true }
     ).catch(() => {});
   }, 5000);
+
+  // Auto-detect & resumably download Windows updates in the background (packaged/portable builds)
+  if (process.platform === 'win32' && !fs.existsSync(path.join(ROOT_DIR, '.git'))) {
+    const existingReady = readReadyUpdate(UPDATES_DIR, APP_VERSION);
+    if (existingReady) {
+      setTimeout(() => {
+        try {
+          globalThis.__lyricstageOnUpdateReady?.(existingReady);
+        } catch {
+          // ignore
+        }
+      }, 2500);
+    } else {
+      setTimeout(async () => {
+        try {
+          const { status, release: j } = await fetchLatestGitHubRelease();
+          if (status !== 200 || !j) return;
+          const tag = String(j.tag_name || `v${APP_VERSION}`);
+          if (compareSemver(tag, APP_VERSION) <= 0) return;
+          const assets = Array.isArray(j.assets) ? j.assets : [];
+          const winPick = pickWindowsReleaseAsset(assets, detectWindowsRuntime());
+          const winAsset = winPick.asset;
+          if (!winAsset?.browser_download_url) return;
+          const sumAsset = assets.find((a) => /^SHA256SUMS\.txt$/i.test(a?.name || '')) || null;
+          startBackgroundPcUpdateDownload({
+            hasUpdate: true,
+            canSelfInstall: true,
+            latestTag: tag,
+            downloadUrl: winAsset.browser_download_url,
+            assetName: winAsset.name || '',
+            assetKind: winPick.kind,
+            assetSizeBytes: Number(winAsset.size) || 0,
+            checksumUrl: sumAsset?.browser_download_url || '',
+            releaseUrl: j.html_url || `https://github.com/${GITHUB_REPO}/releases`,
+          });
+        } catch {
+          // silent offline boot
+        }
+      }, 10000);
+    }
+  }
 
   if (lanEnabled) {
     startUdpDiscoveryResponder(_activeListenPort);

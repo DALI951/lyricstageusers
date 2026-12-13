@@ -38,7 +38,7 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   int _tab = 0; // 0 = Library, 1 = Stage, 2 = Add, 3 = Sync
   String _query = '';
   String _filter = 'all'; // all | suno | youtube | local | fav
@@ -58,11 +58,9 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _busyAttach = false;
   String _ytDownloadMsg = '';
   AppUpdateInfo? _updateInfo;
+  UpdateDownloadState _updState = const UpdateDownloadState();
   bool _dismissedUpdate = false;
-  bool _updatingApp = false;
-  double _updateProgress = 0;
-  String _updateLabel = '';
-  String? _downloadedApkPath;
+  DateTime _lastUpdateCheckAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   final ScrollController _lyricsScroll = ScrollController();
   int _lastScrolledCue = -99;
@@ -73,11 +71,45 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     widget.player.addListener(_syncWakeLock);
     PhoneMediaBridge.setSharedTextListener(_handleIncomingSharedText);
+    PhoneMediaBridge.addUpdateDownloadListener(_handleUpdateStateEvent);
     unawaited(_loadUiPrefs());
     unawaited(_checkInitialSharedText());
     unawaited(_checkUpdateSilently());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_refreshUpdateStateOnResume());
+    }
+  }
+
+  void _handleUpdateStateEvent(Map<String, dynamic> raw) {
+    if (!mounted) return;
+    final st = UpdateDownloadState.fromMap(raw);
+    setState(() {
+      _updState = st;
+      if (st.isReady) _dismissedUpdate = false;
+    });
+  }
+
+  Future<void> _refreshUpdateStateOnResume() async {
+    final st = await UpdaterService.getCurrentDownloadState();
+    if (mounted) {
+      setState(() {
+        _updState = st;
+        if (st.isReady) _dismissedUpdate = false;
+      });
+    }
+    if (!st.isReady &&
+        !st.isActive &&
+        DateTime.now().difference(_lastUpdateCheckAt) >
+            const Duration(minutes: 20)) {
+      unawaited(_checkUpdateSilently());
+    }
   }
 
   Future<void> _loadUiPrefs() async {
@@ -128,60 +160,53 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _checkUpdateSilently() async {
+    _lastUpdateCheckAt = DateTime.now();
     try {
-      final info = await UpdaterService.checkLatest();
-      if (mounted && info.hasUpdate) {
-        setState(() => _updateInfo = info);
-      }
+      final res = await UpdaterService.checkAndAutoDownload();
+      if (!mounted) return;
+      setState(() {
+        if (res.info != null) _updateInfo = res.info;
+        _updState = res.state;
+        if (res.state.isReady) _dismissedUpdate = false;
+      });
     } catch (_) {}
   }
 
   Future<void> _startInAppUpdate() async {
-    final info = _updateInfo;
-    if (info == null || _updatingApp) return;
-    setState(() {
-      _updatingApp = true;
-      _updateProgress = 0.02;
-      _updateLabel = 'Preparing update ${info.latestTag}…';
-    });
-    try {
-      if (_downloadedApkPath != null) {
-        final st = await PhoneMediaBridge.installApk(_downloadedApkPath!);
+    // Already downloaded & verified on disk? Launch Android installer immediately!
+    if (_updState.isReady) {
+      try {
+        final st = await PhoneMediaBridge.installApk(_updState.apkPath);
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               content: Text(
                 st == 'needs_permission'
-                    ? 'Enable "Allow from this source" for LyricStage, then tap Install again.'
-                    : 'Installer opened for ${info.latestTag}!',
+                    ? 'Enable "Allow from this source" for LyricStage, then tap Install Update again.'
+                    : 'Installer opened for ${_updState.tag}${_updState.verifiedSha256 ? ' · SHA-256 ✓' : ''}!',
               ),
             ),
           );
         }
-        return;
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Install error: ${e.toString().replaceFirst('Exception: ', '')}')),
+          );
+        }
       }
-      final res = await UpdaterService.downloadAndInstall(
-        info,
-        onProgress: (p, label) {
-          if (mounted) {
-            setState(() {
-              _updateProgress = p;
-              _updateLabel = label;
-            });
-          }
-        },
-      );
-      _downloadedApkPath = res.apkPath;
+      return;
+    }
+
+    final info = _updateInfo;
+    if (info == null || _updState.isActive) return;
+    try {
+      final st = await UpdaterService.startBackgroundDownload(info);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              res.status == 'needs_permission'
-                  ? 'Enable "Allow from this source" in Settings, then tap Install ${info.latestTag} again.'
-                  : 'Installer opened (${info.latestTag}${res.verifiedSha256 ? ' · SHA-256 ✓' : ''})',
-            ),
-          ),
-        );
+        setState(() => _updState = st);
+        if (st.isReady) {
+          await _startInAppUpdate();
+        }
       }
     } catch (e) {
       if (mounted) {
@@ -189,20 +214,15 @@ class _HomeScreenState extends State<HomeScreen> {
           SnackBar(content: Text('Update error: ${e.toString().replaceFirst('Exception: ', '')}')),
         );
       }
-    } finally {
-      if (mounted) {
-        setState(() {
-          _updatingApp = false;
-          _updateLabel = '';
-        });
-      }
     }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.player.removeListener(_syncWakeLock);
     PhoneMediaBridge.setSharedTextListener(null);
+    PhoneMediaBridge.removeUpdateDownloadListener(_handleUpdateStateEvent);
     unawaited(PhoneMediaBridge.setKeepScreenOn(false));
     _incomingShare.dispose();
     _lyricsScroll.dispose();
@@ -1230,46 +1250,71 @@ class _HomeScreenState extends State<HomeScreen> {
                     children: [
                       if (!(_cinemaMode && _tab == 1)) _buildTopBar(pal),
                       if (!(_cinemaMode && _tab == 1) &&
-                          _updateInfo?.hasUpdate == true &&
+                          (_updState.isReady ||
+                              _updState.isActive ||
+                              _updateInfo?.hasUpdate == true) &&
                           !_dismissedUpdate)
                         Container(
                           margin: const EdgeInsets.fromLTRB(14, 0, 14, 6),
                           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                           decoration: BoxDecoration(
-                            color: pal.accent.withValues(alpha: 0.16),
+                            color: _updState.isReady
+                                ? const Color(0x2810B981)
+                                : pal.accent.withValues(alpha: 0.16),
                             borderRadius: BorderRadius.circular(12),
-                            border: Border.all(color: pal.accent.withValues(alpha: 0.45)),
+                            border: Border.all(
+                              color: _updState.isReady
+                                  ? const Color(0xAA34D399)
+                                  : pal.accent.withValues(alpha: 0.45),
+                            ),
                           ),
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Row(
                                 children: [
-                                  Icon(Icons.system_update_rounded, size: 17, color: pal.lit),
+                                  Icon(
+                                    _updState.isReady
+                                        ? Icons.install_mobile_rounded
+                                        : Icons.system_update_rounded,
+                                    size: 17,
+                                    color: _updState.isReady
+                                        ? const Color(0xFF6EE7B7)
+                                        : pal.lit,
+                                  ),
                                   const SizedBox(width: 8),
                                   Expanded(
                                     child: Text(
-                                      _updatingApp
-                                          ? _updateLabel
-                                          : 'Update ${_updateInfo!.latestTag} available',
+                                      _updState.isReady
+                                          ? 'Update ${_updState.tag} downloaded & ready!'
+                                          : _updState.isActive
+                                              ? (_updState.label.isNotEmpty
+                                                  ? _updState.label
+                                                  : 'Downloading update ${_updState.tag}…')
+                                              : 'Update ${_updateInfo?.latestTag ?? _updState.tag} available',
                                       style: const TextStyle(
                                           fontSize: 12, fontWeight: FontWeight.w700),
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                     ),
                                   ),
-                                  if (!_updatingApp) ...[
+                                  if (!_updState.isActive) ...[
                                     FilledButton(
                                       onPressed: _startInAppUpdate,
                                       style: FilledButton.styleFrom(
                                         visualDensity: VisualDensity.compact,
                                         padding: const EdgeInsets.symmetric(horizontal: 10),
-                                        backgroundColor: pal.accent,
+                                        backgroundColor: _updState.isReady
+                                            ? const Color(0xFF34D399)
+                                            : pal.accent,
                                         foregroundColor: Colors.black,
                                       ),
                                       child: Text(
-                                        _downloadedApkPath != null ? 'Install' : 'Update',
-                                        style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800),
+                                        _updState.isReady
+                                            ? 'Install Update'
+                                            : 'Resume Download',
+                                        style: const TextStyle(
+                                            fontSize: 11.5, fontWeight: FontWeight.w800),
                                       ),
                                     ),
                                     IconButton(
@@ -1282,10 +1327,10 @@ class _HomeScreenState extends State<HomeScreen> {
                                   ],
                                 ],
                               ),
-                              if (_updatingApp) ...[
+                              if (_updState.isActive) ...[
                                 const SizedBox(height: 6),
                                 LinearProgressIndicator(
-                                  value: _updateProgress > 0 ? _updateProgress : null,
+                                  value: _updState.progress > 0 ? _updState.progress : null,
                                   minHeight: 3.5,
                                   borderRadius: BorderRadius.circular(4),
                                 ),
@@ -1618,7 +1663,9 @@ class _HomeScreenState extends State<HomeScreen> {
                                                 cues: res.cues,
                                                 timingSource: res.timingSource,
                                                 syncConfidence: res.synced ? 0.92 : null,
+                                                tracks: const {},
                                               ),
+                                              urgentSync: true,
                                             );
                                             ok++;
                                           }
@@ -2150,13 +2197,6 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 const VerticalDivider(width: 14),
                 ActionChip(
-                  avatar: const Icon(Icons.manage_search, size: 15),
-                  label: const Text('Scan Phone', style: TextStyle(fontSize: 11.5)),
-                  visualDensity: VisualDensity.compact,
-                  onPressed: _openScanPhone,
-                ),
-                const SizedBox(width: 6),
-                ActionChip(
                   avatar: const Icon(Icons.playlist_add, size: 15),
                   label: const Text('New Playlist', style: TextStyle(fontSize: 11.5)),
                   visualDensity: VisualDensity.compact,
@@ -2370,6 +2410,15 @@ class _HomeScreenState extends State<HomeScreen> {
                   _openEditSong(s, tapSync: true);
                 },
               ),
+              if (widget.repo.hasLocalAudio(s))
+                ListTile(
+                  leading: const Icon(Icons.folder_copy_outlined),
+                  title: const Text('Save copy to Music/LyricStage'),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _exportSongToMusic(s);
+                  },
+                ),
               ListTile(
                 leading: const Icon(Icons.checklist_rounded),
                 title: const Text('Select Multiple Songs'),
@@ -2564,16 +2613,6 @@ class _HomeScreenState extends State<HomeScreen> {
                           onPressed: _busyYtDownload ? null : () => _downloadYtAudio(song),
                         ),
                       ),
-                    if (widget.repo.hasLocalAudio(song))
-                      Padding(
-                        padding: const EdgeInsets.only(right: 6),
-                        child: ActionChip(
-                          avatar: const Icon(Icons.folder_copy_outlined, size: 14),
-                          label: const Text('Save to Music', style: TextStyle(fontSize: 11.5)),
-                          visualDensity: VisualDensity.compact,
-                          onPressed: () => _exportSongToMusic(song),
-                        ),
-                      ),
                     if (!song.isYouTube && !widget.repo.hasLocalAudio(song)) ...[
                       if (song.isSuno)
                         Padding(
@@ -2601,10 +2640,12 @@ class _HomeScreenState extends State<HomeScreen> {
                             avatar: const Icon(Icons.open_in_new, size: 14),
                             label: const Text('Open Suno', style: TextStyle(fontSize: 11.5)),
                             visualDensity: VisualDensity.compact,
-                            onPressed: () => launchUrl(
-                              Uri.parse(song.sourceUrl),
-                              mode: LaunchMode.externalApplication,
-                            ),
+                            onPressed: () {
+                              final u = Uri.tryParse(song.sourceUrl);
+                              if (u != null) {
+                                launchUrl(u, mode: LaunchMode.externalApplication);
+                              }
+                            },
                           ),
                         ),
                       Padding(
@@ -2733,13 +2774,13 @@ class _HomeScreenState extends State<HomeScreen> {
                           onPressed: () => _openEditSong(song, tapSync: true),
                         ),
                       ),
-                    if (song.cues.isEmpty || song.timingSource == 'bpm')
+                    if (song.cues.isNotEmpty && song.timingSource == 'bpm')
                       Padding(
                         padding: const EdgeInsets.only(right: 6),
                         child: ActionChip(
                           avatar: const Icon(Icons.auto_awesome_rounded, size: 14),
                           label: Text(
-                            _busyFetchLyrics ? 'Searching…' : 'Fetch Lyrics',
+                            _busyFetchLyrics ? 'Searching…' : 'Fetch Synced Lyrics',
                             style: const TextStyle(fontSize: 11.5),
                           ),
                           visualDensity: VisualDensity.compact,

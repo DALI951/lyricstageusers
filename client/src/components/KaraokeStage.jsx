@@ -151,9 +151,11 @@ export default function KaraokeStage({
           startMs: c.startMs,
           endMs: c.endMs,
           firstIdx: i,
+          lastIdx: i,
         });
       } else {
         last.endMs = Math.max(last.endMs, c.endMs);
+        last.lastIdx = i;
       }
     }
     return groups;
@@ -466,18 +468,6 @@ export default function KaraokeStage({
                     </button>
                   </>
                 )}
-                {hasAudio && onSaveMp3 && (
-                  <button
-                    type="button"
-                    className="btn-ghost btn-sm"
-                    onClick={onSaveMp3}
-                    disabled={busyAction === 'save-mp3'}
-                    title="Convert & save MP3 into Music/LyricStage and download file"
-                  >
-                    <Download size={13} />
-                    {busyAction === 'save-mp3' ? 'Saving MP3…' : 'Download MP3'}
-                  </button>
-                )}
                 <button type="button" className="btn-ghost btn-sm" onClick={onOpenEdit}>
                   <Pencil size={13} />
                   Edit Track
@@ -573,7 +563,7 @@ export default function KaraokeStage({
                     disabled={Boolean(busyAction)}
                   >
                     <Wand2 size={12} />
-                    {busyAction === 'sync' ? 'Syncing…' : isYouTube ? 'Subtitles / AI' : 'AI Sync'}
+                    {busyAction === 'sync' ? 'Syncing…' : isYouTubeSource ? 'Subtitles / AI' : 'AI Sync'}
                   </button>
                 )}
           </div>
@@ -646,7 +636,7 @@ export default function KaraokeStage({
           {sectionJumpList.length > 1 && !tapSync.active && (
             <div className="section-jump-bar" aria-label="Jump to song section">
               {sectionJumpList.map((sec, i) => {
-                const isCur = activeCue?.section === sec.label && activeIdx >= sec.firstIdx;
+                const isCur = activeIdx >= sec.firstIdx && activeIdx <= sec.lastIdx;
                 return (
                   <button
                     key={`${sec.label}-${i}`}
@@ -767,10 +757,10 @@ export default function KaraokeStage({
                 <div className="empty-orb">♪</div>
                 <h3>No timed lyrics yet</h3>
                 <p>
-                  {isYouTube
-                    ? 'Fetch this video’s YouTube subtitles first — Gemini audio scan only runs if no subtitles exist.'
+                  {isYouTubeSource
+                    ? 'Fetch synced lyrics for free via LRCLIB, check YouTube subtitles, or transcribe vocals with Gemini AI.'
                     : hasAudio
-                      ? 'Let Gemini transcribe this track with word-level timestamps, or paste your own lyric block.'
+                      ? 'Fetch free synced lyrics via LRCLIB, let Gemini transcribe vocals with word-level timing, or paste lyrics.'
                       : 'Paste a lyric block or attach an audio file to start singing.'}
                 </p>
                 <div className="empty-actions">
@@ -787,7 +777,7 @@ export default function KaraokeStage({
                         : 'Fetch Synced Lyrics (Free)'}
                     </button>
                   )}
-                  {(hasAudio || isYouTube) && (
+                  {(hasAudio || isYouTubeSource) && (
                     <button
                       type="button"
                       className={onFetchLyrics ? 'btn-ghost' : 'btn-accent'}
@@ -796,10 +786,10 @@ export default function KaraokeStage({
                     >
                       <Wand2 size={16} />
                       {busyAction === 'sync'
-                        ? isYouTube
+                        ? isYouTubeSource
                           ? 'Fetching subtitles…'
                           : 'Listening to vocals…'
-                        : isYouTube
+                        : isYouTubeSource
                           ? 'Load Subtitles (AI if none)'
                           : 'Generate Lyrics with AI'}
                     </button>
