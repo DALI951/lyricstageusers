@@ -5,6 +5,7 @@ import {
   Music2,
   Pause,
   Play,
+  SkipBack,
   SkipForward,
   Tv,
   Wifi,
@@ -385,8 +386,28 @@ export default function TvCastStage() {
         )}
       </main>
 
+      {/* Bottom Live Song Progress Line */}
+      {song && (
+        <div className="tv-progress-rail" aria-hidden="true">
+          <div
+            className="tv-progress-fill"
+            style={{
+              width: `${Math.min(100, Math.max(0, (nowSec / Math.max(0.1, remoteState?.durationSec || song.durationSec || 1)) * 100)).toFixed(2)}%`,
+            }}
+          />
+        </div>
+      )}
+
       {/* Auto-Hiding Hover Party Controls */}
       <footer className={`tv-hover-controls ${controlsVisible ? 'is-visible' : ''}`}>
+        <button
+          type="button"
+          className="chip-mini"
+          onClick={() => sendCmd('prev')}
+          title="Previous Song on PC"
+        >
+          <SkipBack size={13} /> Prev
+        </button>
         <button
           type="button"
           className="chip-mini"

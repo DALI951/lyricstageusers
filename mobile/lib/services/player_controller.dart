@@ -911,11 +911,31 @@ class PlayerController extends ChangeNotifier {
   }
 
   Future<void> cycleSpeed() async {
-    const speeds = [0.75, 0.85, 1.0, 1.1, 1.25];
+    const speeds = [0.75, 0.85, 1.0, 1.15, 1.25];
     final idx = speeds.indexOf(playbackRate);
-    playbackRate = speeds[(idx + 1) % speeds.length];
-    await _audio.setSpeed(playbackRate);
+    await setPlaybackRate(speeds[(idx + 1) % speeds.length]);
+  }
+
+  Future<void> setPlaybackRate(double rate) async {
+    playbackRate = rate.clamp(0.5, 2.0);
+    try {
+      await _audio.setSpeed(playbackRate);
+    } catch (_) {}
     await ytBridge.setPlaybackRate?.call(playbackRate);
+    notifyListeners();
+  }
+
+  void setLoopRange(double startSec, double endSec) {
+    final maxD = durationSec > 0
+        ? durationSec
+        : (playingSong?.durationSec ?? 0) > 0
+            ? playingSong!.durationSec
+            : 36000.0;
+    final a = startSec.clamp(0.0, maxD);
+    final b = endSec.clamp(0.0, maxD);
+    if (b <= a + 0.35) return;
+    loopA = a;
+    loopB = b;
     notifyListeners();
   }
 

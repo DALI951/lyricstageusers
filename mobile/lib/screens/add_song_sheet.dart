@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../models/song.dart';
 import '../services/library_repo.dart';
 import '../services/lyric_parser.dart';
@@ -150,6 +151,18 @@ class _AddSongSheetState extends State<AddSongSheet> {
       return true;
     }
     return false;
+  }
+
+  Future<void> _pasteClipboardInto(TextEditingController ctrl, int sourceTab) async {
+    final data = await Clipboard.getData('text/plain');
+    final txt = (data?.text ?? '').trim();
+    if (txt.isEmpty || !mounted) return;
+    if (!_smartRoute(txt, sourceTab)) {
+      setState(() {
+        ctrl.text = txt;
+        _error = null;
+      });
+    }
   }
 
   Future<void> _pickAudio({required bool forPaste}) async {
@@ -350,9 +363,14 @@ class _AddSongSheetState extends State<AddSongSheet> {
             if (_tab == _tabSuno) ...[
               TextField(
                 controller: _sunoUrlCtrl,
-                decoration: const InputDecoration(
+                decoration: InputDecoration(
                   labelText: 'Suno Song Link',
                   hintText: 'https://suno.com/song/...',
+                  suffixIcon: IconButton(
+                    tooltip: 'Paste from clipboard',
+                    icon: const Icon(Icons.content_paste_rounded, size: 19),
+                    onPressed: () => _pasteClipboardInto(_sunoUrlCtrl, _tabSuno),
+                  ),
                 ),
                 keyboardType: TextInputType.url,
                 onChanged: (v) => _smartRoute(v, _tabSuno),
@@ -382,9 +400,14 @@ class _AddSongSheetState extends State<AddSongSheet> {
             ] else if (_tab == _tabYouTube) ...[
               TextField(
                 controller: _ytUrlCtrl,
-                decoration: const InputDecoration(
+                decoration: InputDecoration(
                   labelText: 'YouTube Video URL',
                   hintText: 'https://www.youtube.com/watch?v=...',
+                  suffixIcon: IconButton(
+                    tooltip: 'Paste from clipboard',
+                    icon: const Icon(Icons.content_paste_rounded, size: 19),
+                    onPressed: () => _pasteClipboardInto(_ytUrlCtrl, _tabYouTube),
+                  ),
                 ),
                 keyboardType: TextInputType.url,
                 onChanged: (v) => _smartRoute(v, _tabYouTube),

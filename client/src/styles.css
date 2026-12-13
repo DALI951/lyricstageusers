@@ -4576,3 +4576,371 @@ kbd {
     grid-template-columns: 1fr;
   }
 }
+
+
+/* ==========================================================================
+   LyricStage v2.6 — Section Jump, Lyric Bookmarks, Practice Score, Stats & QR
+   ========================================================================== */
+
+.lyrics-top-tools {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.section-jump-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 2px 4px 10px;
+  scrollbar-width: none;
+}
+.section-jump-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.section-jump-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: rgba(255, 240, 248, 0.78);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.16s, border-color 0.16s, color 0.16s;
+}
+.section-jump-pill:hover,
+.section-jump-pill.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--lit);
+}
+
+.section-loop-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  border-radius: 999px;
+  opacity: 0.55;
+  transition: opacity 0.15s, background 0.15s;
+}
+.section-loop-btn:hover {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.lyric-inline-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  margin-bottom: 10px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(15, 10, 22, 0.65);
+}
+.lyric-inline-search input {
+  flex: 1;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.lyric-cue-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.lyric-cue-row .lyric-cue-btn {
+  flex: 1;
+  min-width: 0;
+}
+.lyric-cue-row.is-pinned .lyric-cue-btn {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.lyric-line-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+  flex-shrink: 0;
+}
+.lyric-cue-row:hover .lyric-line-actions,
+.lyric-cue-row.is-pinned .lyric-line-actions {
+  opacity: 1;
+}
+.lyric-act-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(20, 12, 28, 0.65);
+  color: rgba(255, 232, 245, 0.72);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+.lyric-act-btn:hover,
+.lyric-act-btn.is-pinned {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--lit);
+}
+
+/* Live Pitch Practice Score Strip */
+.tuner-score-strip {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.tuner-score-strip strong {
+  color: var(--lit);
+}
+
+/* Command Palette Active Keyboard Row */
+.pal-row.is-selected {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+/* Listening Stats & Library Health Dashboard */
+.stats-dashboard {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.stats-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 10px;
+}
+.stats-kpi {
+  padding: 12px 10px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.045);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  text-align: center;
+  color: var(--accent);
+}
+.stats-kpi strong {
+  font-size: 20px;
+  font-weight: 800;
+  color: var(--text-primary);
+}
+.stats-kpi span {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.stats-section {
+  padding: 13px 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.035);
+}
+.stats-two-col {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+}
+.stats-mood-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+.stats-mood-row {
+  display: grid;
+  grid-template-columns: 140px 1fr 34px;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+}
+.stats-mood-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.stats-bar-track {
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.stats-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.3s ease;
+}
+.stats-rank-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 8px;
+}
+.stats-rank-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+.stats-rank-row:not(.is-static):hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.stats-rank-row.is-static {
+  cursor: default;
+}
+.stats-rank-num {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 800;
+  color: var(--accent);
+  width: 24px;
+}
+.stats-rank-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.stats-rank-main strong {
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.stats-rank-main small {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.stats-health-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 8px;
+}
+.stats-dup-box {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  background: rgba(251, 191, 36, 0.08);
+}
+.stats-dup-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #fde68a;
+  margin-bottom: 6px;
+}
+.stats-dup-group {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.stats-dup-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 0;
+  font-size: 12px;
+}
+
+/* QR Code Cards (Party TV & Phone Pairing) */
+.tv-url-qr-layout {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-top: 8px;
+}
+.qr-badge-box {
+  flex-shrink: 0;
+  padding: 8px;
+  border-radius: 14px;
+  background: #ffffff;
+  color: #120814;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.38);
+}
+.qr-badge-box span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 800;
+}
+.pair-qr-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+.pair-qr-img {
+  border-radius: 8px;
+  background: #ffffff;
+  padding: 4px;
+  flex-shrink: 0;
+}
+
+/* Party TV Live Progress Line */
+.tv-progress-rail {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 4px;
+  background: rgba(255, 255, 255, 0.12);
+  z-index: 25;
+}
+.tv-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2, #a855f7));
+  transition: width 0.2s linear;
+}

@@ -54,14 +54,24 @@ export class AudioReactiveEngine {
     this.dryGain = null;
     this.karaokeGain = null;
     this.eqFilters = [];
+    this.widthMidGain = null;
+    this.widthSideGainL = null;
+    this.widthSideGainR = null;
     this.reverbDry = null;
     this.reverbWet = null;
     this.convolver = null;
+    this.compBypassGain = null;
+    this.compWetGain = null;
+    this.compressor = null;
+    this.fadeGain = null;
 
     // Stored parameters (applied immediately on attach!)
     this.vocalRemoval = 0; // 0..1
     this.eqGains = [0, 0, 0, 0, 0];
+    this.stereoWidth = 1.0; // 0 (mono) .. 1 (natural) .. 1.6 (wide stage)
     this.reverbMix = 0; // 0..0.65
+    this.loudnessNorm = false; // auto-level dynamics compressor
+    this.fadeLevel = 1.0; // smooth crossfade / fade-in gain
   }
 
   attach(audioEl) {
@@ -127,6 +137,40 @@ export class AudioReactiveEngine {
         return f;
       });
 
+      // --- Stage 2b: Stereo Width / Spatial Stage (Mid/Side Matrix — exact bypass at 1.0) ---
+      const wSplit = ctx.createChannelSplitter(2);
+      const wMerge = ctx.createChannelMerger(2);
+      const halfL = ctx.createGain();
+      halfL.gain.value = 0.5;
+      const halfR = ctx.createGain();
+      halfR.gain.value = 0.5;
+      const midBus = ctx.createGain();
+      const invHalfR = ctx.createGain();
+      invHalfR.gain.value = -0.5;
+      const sideBus = ctx.createGain();
+
+      node.connect(wSplit);
+      wSplit.connect(halfL, 0);
+      wSplit.connect(halfR, 1);
+      wSplit.connect(invHalfR, 1);
+      halfL.connect(midBus);
+      halfR.connect(midBus);
+      halfL.connect(sideBus);
+      invHalfR.connect(sideBus);
+
+      this.widthMidGain = ctx.createGain();
+      this.widthSideGainL = ctx.createGain();
+      this.widthSideGainR = ctx.createGain();
+      midBus.connect(this.widthMidGain);
+      sideBus.connect(this.widthSideGainL);
+      sideBus.connect(this.widthSideGainR);
+
+      this.widthMidGain.connect(wMerge, 0, 0);
+      this.widthMidGain.connect(wMerge, 0, 1);
+      this.widthSideGainL.connect(wMerge, 0, 0);
+      this.widthSideGainR.connect(wMerge, 0, 1);
+      node = wMerge;
+
       // --- Stage 3: Procedural Stereo Reverb ---
       this.reverbDry = ctx.createGain();
       this.reverbWet = ctx.createGain();
@@ -140,11 +184,36 @@ export class AudioReactiveEngine {
       this.convolver.connect(this.reverbWet);
       this.reverbWet.connect(postMix);
 
-      // --- Stage 4: Analyser -> Speakers ---
+      // --- Stage 3b: Optional Smart Auto-Level / Loudness Normalizer ---
+      this.compressor = ctx.createDynamicsCompressor();
+      this.compressor.threshold.value = -20;
+      this.compressor.knee.value = 18;
+      this.compressor.ratio.value = 4.5;
+      this.compressor.attack.value = 0.008;
+      this.compressor.release.value = 0.22;
+
+      const compMakeup = ctx.createGain();
+      compMakeup.gain.value = 1.45;
+      this.compBypassGain = ctx.createGain();
+      this.compWetGain = ctx.createGain();
+      const normOut = ctx.createGain();
+
+      postMix.connect(this.compBypassGain);
+      this.compBypassGain.connect(normOut);
+      postMix.connect(this.compressor);
+      this.compressor.connect(compMakeup);
+      compMakeup.connect(this.compWetGain);
+      this.compWetGain.connect(normOut);
+
+      // --- Stage 4: Smooth Fade Gain -> Analyser -> Speakers ---
+      this.fadeGain = ctx.createGain();
+      this.fadeGain.gain.value = this.fadeLevel;
+      normOut.connect(this.fadeGain);
+
       this.analyser = ctx.createAnalyser();
       this.analyser.fftSize = 256;
       this.analyser.smoothingTimeConstant = 0.8;
-      postMix.connect(this.analyser);
+      this.fadeGain.connect(this.analyser);
       this.analyser.connect(ctx.destination);
 
       this.freqData = new Uint8Array(this.analyser.frequencyBinCount);
@@ -168,10 +237,22 @@ export class AudioReactiveEngine {
       const g = Math.max(-12, Math.min(12, this.eqGains[i] || 0));
       this.eqFilters[i].gain.setTargetAtTime(g, now, 0.03);
     }
+    const sw = Math.max(0, Math.min(1.6, Number(this.stereoWidth) ?? 1.0));
+    if (this.widthMidGain && this.widthSideGainL && this.widthSideGainR) {
+      // Slight gentle mid compensation when widening so perceived level stays consistent
+      const midScale = sw > 1 ? 1 / (1 + (sw - 1) * 0.12) : 1;
+      this.widthMidGain.gain.setTargetAtTime(midScale, now, 0.03);
+      this.widthSideGainL.gain.setTargetAtTime(sw, now, 0.03);
+      this.widthSideGainR.gain.setTargetAtTime(-sw, now, 0.03);
+    }
     const rm = Math.max(0, Math.min(0.65, this.reverbMix));
     if (this.reverbDry && this.reverbWet) {
       this.reverbDry.gain.setTargetAtTime(1 - rm * 0.32, now, 0.03);
       this.reverbWet.gain.setTargetAtTime(rm, now, 0.03);
+    }
+    if (this.compBypassGain && this.compWetGain) {
+      this.compBypassGain.gain.setTargetAtTime(this.loudnessNorm ? 0 : 1, now, 0.04);
+      this.compWetGain.gain.setTargetAtTime(this.loudnessNorm ? 1 : 0, now, 0.04);
     }
   }
 
@@ -186,9 +267,32 @@ export class AudioReactiveEngine {
     this._syncParams();
   }
 
+  setStereoWidth(width) {
+    this.stereoWidth = Math.max(0, Math.min(1.6, Number.isFinite(Number(width)) ? Number(width) : 1.0));
+    this._syncParams();
+  }
+
   setReverbMix(mix) {
     this.reverbMix = Math.max(0, Math.min(0.65, Number(mix) || 0));
     this._syncParams();
+  }
+
+  setLoudnessNorm(enabled) {
+    this.loudnessNorm = Boolean(enabled);
+    this._syncParams();
+  }
+
+  setFadeGain(level, rampSec = 0) {
+    this.fadeLevel = Math.max(0, Math.min(1, Number.isFinite(Number(level)) ? Number(level) : 1));
+    if (!this.ctx || !this.fadeGain) return;
+    const now = this.ctx.currentTime;
+    this.fadeGain.gain.cancelScheduledValues(now);
+    if (rampSec > 0.01) {
+      this.fadeGain.gain.setValueAtTime(this.fadeGain.gain.value, now);
+      this.fadeGain.gain.linearRampToValueAtTime(this.fadeLevel, now + rampSec);
+    } else {
+      this.fadeGain.gain.setTargetAtTime(this.fadeLevel, now, 0.02);
+    }
   }
 
   resume() {

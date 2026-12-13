@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "LyricStage Sender — YouTube & Suno",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "One-click send any Suno AI song (auto-downloads MP3 & runs Gemini vocal sync) or YouTube video (real subtitles, clean video) directly to LyricStage on your PC.",
   "permissions": [
     "activeTab",
@@ -34,6 +34,14 @@
   },
   "background": {
     "service_worker": "background.js"
+  },
+  "commands": {
+    "send-current-tab": {
+      "suggested_key": {
+        "default": "Alt+Shift+L"
+      },
+      "description": "Send the active YouTube or Suno song to LyricStage"
+    }
   },
   "content_scripts": [
     {

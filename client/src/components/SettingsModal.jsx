@@ -21,6 +21,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api } from '../lib/api.js';
+import { qrToSvgDataUri } from '../lib/qr-svg.js';
 
 export default function SettingsModal({ open, settings, updateInfo, onClose, onSaved, onLibraryRestored, onUpdateChecked, onOpenLogin }) {
   const [apiKeyInput, setApiKeyInput] = useState('');
@@ -1121,6 +1122,20 @@ export default function SettingsModal({ open, settings, updateInfo, onClose, onS
                 </button>
               )}
             </div>
+            {pairing?.deepLink && (
+              <div className="pair-qr-row">
+                <img
+                  src={qrToSvgDataUri(pairing.deepLink)}
+                  alt="Scan with phone to pair"
+                  width={96}
+                  height={96}
+                  className="pair-qr-img"
+                />
+                <div className="studio-hint" style={{ margin: 0 }}>
+                  <strong>Quick Scan:</strong> Scan this QR code with your Android camera (or paste the pair link) — enters your PC Wi-Fi IP and 6-digit code automatically!
+                </div>
+              </div>
+            )}
             <div style={{ marginTop: 10, paddingTop: 8, borderTop: '1px solid rgba(255,255,255,0.08)' }}>
               <div className="studio-hint" style={{ margin: '0 0 6px' }}>
                 <Lock size={11} style={{ marginRight: 5, verticalAlign: '-1px' }} />

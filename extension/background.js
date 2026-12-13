@@ -192,9 +192,68 @@ async function sendTrackToLyricStage(payload) {
   }
 }
 
+async function getRemoteState(overrideUrl) {
+  const prefs = await getPrefs();
+  const base = (overrideUrl || prefs.serverUrl).replace(/\/+$/, '');
+  try {
+    const res = await fetch(`${base}/api/remote/state`, { signal: AbortSignal.timeout(2500) });
+    if (!res.ok) return { ok: false };
+    return await res.json();
+  } catch {
+    return { ok: false };
+  }
+}
+
+async function sendRemoteCommand(command, overrideUrl) {
+  const prefs = await getPrefs();
+  const base = (overrideUrl || prefs.serverUrl).replace(/\/+$/, '');
+  try {
+    const res = await fetch(`${base}/api/remote/command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command }),
+      signal: AbortSignal.timeout(2500),
+    });
+    return { ok: res.ok };
+  } catch {
+    return { ok: false };
+  }
+}
+
+chrome.commands?.onCommand?.addListener(async (command) => {
+  if (command !== 'send-current-tab') return;
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.id || !tab.url) return;
+    let track = null;
+    try {
+      const resp = await chrome.tabs.sendMessage(tab.id, { type: 'GET_PAGE_TRACK' });
+      track = resp?.track || null;
+    } catch {
+      // Fallback from tab URL
+      if (/^https?:\/\/(?:www\.|music\.)?youtube\.com\/(?:watch\?.*v=|shorts\/)/i.test(tab.url)) {
+        track = { kind: 'youtube', url: tab.url, titleHint: tab.title || '' };
+      } else if (/^https?:\/\/(?:www\.|app\.)?suno\.(?:com|ai)\/(?:song|s)\//i.test(tab.url)) {
+        track = { kind: 'suno', url: tab.url, titleHint: tab.title || '' };
+      }
+    }
+    if (track) await sendTrackToLyricStage(track);
+  } catch {
+    // ignore
+  }
+});
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === 'CHECK_SERVER') {
     checkServer(msg.serverUrl).then(sendResponse);
+    return true;
+  }
+  if (msg?.type === 'GET_REMOTE_STATE') {
+    getRemoteState(msg.serverUrl).then(sendResponse);
+    return true;
+  }
+  if (msg?.type === 'SEND_REMOTE_CMD') {
+    sendRemoteCommand(msg.command, msg.serverUrl).then(sendResponse);
     return true;
   }
   if (msg?.type === 'SEND_TO_LYRICSTAGE') {

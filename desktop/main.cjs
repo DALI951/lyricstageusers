@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, shell, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, Menu, Tray, globalShortcut, nativeImage, shell, ipcMain, dialog } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -8,6 +8,7 @@ const APP_URL = `http://127.0.0.1:${APP_PORT}`;
 const ROOT_DIR = path.resolve(__dirname, '..');
 
 let mainWindow = null;
+let tray = null;
 let serverHandle = null;
 let isQuitting = false;
 
@@ -229,6 +230,91 @@ ipcMain.handle('desktop:open-data-dir', () => {
   return shell.openPath(resolveDataDir());
 });
 
+function sendDeckCommand(command) {
+  fetch(`${APP_URL}/api/remote/command`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ command }),
+  }).catch(() => {});
+}
+
+function createSystemTray() {
+  if (tray) return;
+  try {
+    const icoPath = path.join(__dirname, 'assets', 'icon.ico');
+    const pngPath = path.join(__dirname, 'assets', 'icon.png');
+    const chosen = fs.existsSync(icoPath) ? icoPath : fs.existsSync(pngPath) ? pngPath : '';
+    if (!chosen) return;
+    let img = nativeImage.createFromPath(chosen);
+    if (process.platform === 'win32' && !img.isEmpty()) {
+      img = img.resize({ width: 16, height: 16 });
+    }
+    tray = new Tray(img);
+    tray.setToolTip('LyricStage — Karaoke & Lyric Studio');
+    const trayMenu = Menu.buildFromTemplate([
+      {
+        label: 'Show / Focus LyricStage',
+        click: () => focusMainWindow(),
+      },
+      { type: 'separator' },
+      {
+        label: 'Play / Pause',
+        click: () => sendDeckCommand('togglePlay'),
+      },
+      {
+        label: 'Previous Track',
+        click: () => sendDeckCommand('prev'),
+      },
+      {
+        label: 'Next Track',
+        click: () => sendDeckCommand('next'),
+      },
+      { type: 'separator' },
+      {
+        label: 'Open Party / TV Cast Stage',
+        click: () => shell.openExternal(`${APP_URL}/tv`),
+      },
+      {
+        label: 'Open Data Folder',
+        click: () => shell.openPath(resolveDataDir()),
+      },
+      { type: 'separator' },
+      {
+        label: 'Quit LyricStage',
+        click: () => {
+          isQuitting = false;
+          app.quit();
+        },
+      },
+    ]);
+    tray.setContextMenu(trayMenu);
+    tray.on('click', () => {
+      if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized()) {
+        mainWindow.focus();
+      } else {
+        focusMainWindow();
+      }
+    });
+  } catch {
+    // Tray is optional on headless environments
+  }
+}
+
+function registerGlobalMediaKeys() {
+  const bindings = [
+    ['MediaPlayPause', 'togglePlay'],
+    ['MediaNextTrack', 'next'],
+    ['MediaPreviousTrack', 'prev'],
+  ];
+  for (const [accel, cmd] of bindings) {
+    try {
+      globalShortcut.register(accel, () => sendDeckCommand(cmd));
+    } catch {
+      // Another app may hold the hardware media key; browser MediaSession remains active
+    }
+  }
+}
+
 app.whenReady().then(async () => {
   // Clean minimal menu (keeps Ctrl+R, F11, DevTools shortcut, Quit)
   const template = [
@@ -285,6 +371,8 @@ app.whenReady().then(async () => {
   try {
     await ensureEmbeddedServer();
     createMainWindow();
+    createSystemTray();
+    registerGlobalMediaKeys();
   } catch (err) {
     dialog.showErrorBox(
       'LyricStage Startup Error',
@@ -317,6 +405,16 @@ app.on('before-quit', async (event) => {
     }
     app.exit(0);
   }
+});
+
+app.on('will-quit', () => {
+  try {
+    globalShortcut.unregisterAll();
+  } catch {}
+  try {
+    tray?.destroy();
+    tray = null;
+  } catch {}
 });
 
 app.on('window-all-closed', () => {

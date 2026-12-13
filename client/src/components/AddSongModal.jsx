@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   FileText,
   Image as ImageIcon,
+  Layers,
   Link2,
   Loader2,
   Music,
@@ -129,6 +130,10 @@ export default function AddSongModal({
   const [audioDur, setAudioDur] = useState(0);
   const [coverFile, setCoverFile] = useState(null);
   const [pasteAutoSync, setPasteAutoSync] = useState(true);
+
+  // Batch Links state (paste multiple Suno & YouTube URLs one per line!)
+  const [batchText, setBatchText] = useState('');
+  const [batchProgress, setBatchProgress] = useState('');
 
   const audioInputRef = useRef(null);
   const coverInputRef = useRef(null);
@@ -294,6 +299,57 @@ export default function AddSongModal({
     }
   };
 
+  const handleImportBatch = async (e) => {
+    e.preventDefault();
+    const urls = batchText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => /^https?:\/\//i.test(l));
+    if (!urls.length) {
+      setError('Paste one or more Suno or YouTube URLs (one per line).');
+      return;
+    }
+    setError('');
+    setWorking(true);
+    let lastSong = null;
+    let okCount = 0;
+    const errors = [];
+    try {
+      for (let i = 0; i < urls.length; i++) {
+        const u = urls[i];
+        setBatchProgress(`Importing ${i + 1} / ${urls.length}…`);
+        try {
+          if (/^https?:\/\/(?:www\.|app\.)?suno\.(?:com|ai)\//i.test(u)) {
+            const { song } = await api.importSuno({ url: u });
+            lastSong = song;
+            okCount++;
+          } else if (/^https?:\/\/(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)\//i.test(u)) {
+            const { song } = await api.importYouTube({ url: u, captionLang: 'auto', skipCaptions: false });
+            lastSong = song;
+            okCount++;
+          } else {
+            errors.push(`Unsupported link: ${u.slice(0, 50)}`);
+          }
+        } catch (err) {
+          errors.push(`${u.slice(0, 42)}: ${err?.message || 'failed'}`);
+        }
+      }
+      if (lastSong) {
+        onImported(lastSong, { autoSync: false, preferStageMode: true });
+      }
+      if (okCount > 0 && errors.length === 0) {
+        setBatchText('');
+        setBatchProgress('');
+        onClose();
+      } else {
+        setBatchProgress(`Imported ${okCount}/${urls.length} tracks.`);
+        if (errors.length) setError(errors.slice(0, 3).join(' · '));
+      }
+    } finally {
+      setWorking(false);
+    }
+  };
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-card modal-lg" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
@@ -340,6 +396,17 @@ export default function AddSongModal({
           >
             <FileText size={15} />
             Paste Lyrics + Audio
+          </button>
+          <button
+            type="button"
+            className={`modal-tab ${tab === 'batch' ? 'active' : ''}`}
+            onClick={() => {
+              setTab('batch');
+              setError('');
+            }}
+          >
+            <Layers size={15} />
+            Batch Links
           </button>
         </div>
 
@@ -521,7 +588,7 @@ export default function AddSongModal({
               </button>
             </div>
             <p className="field-hint">
-              Uses the built-in <code>json3</code>/<code>SRV3</code> karaoke beat parser. Videos with no captions fall back to Gemini AI audio listening!
+              Uses LyricStage&apos;s built-in json3/SRV3 karaoke beat parser. Videos with no captions fall back to Gemini AI audio listening!
             </p>
 
             {ytPreview && (
@@ -800,6 +867,49 @@ export default function AddSongModal({
                   </>
                 ) : (
                   'Create Karaoke Stage'
+                )}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {/* TAB 4: BATCH LINKS QUEUE */}
+        {tab === 'batch' && (
+          <form className="modal-body" onSubmit={handleImportBatch}>
+            <label className="field-label">Paste multiple Suno or YouTube URLs (one per line)</label>
+            <textarea
+              rows={8}
+              value={batchText}
+              onChange={(e) => setBatchText(e.target.value)}
+              placeholder={
+                'https://suno.com/song/...\nhttps://www.youtube.com/watch?v=...\nhttps://youtu.be/...'
+              }
+            />
+            <p className="field-hint">
+              Automatically detects Suno vs YouTube links, extracts lyrics &amp; cover art, and adds every track to your library in one shot. You can also drop multiple MP3/FLAC files straight onto the app window!
+            </p>
+            {batchProgress && (
+              <div className="alert-banner alert-info">
+                {working && <Loader2 size={14} className="spin" />}
+                <span>{batchProgress}</span>
+              </div>
+            )}
+            <div className="modal-foot">
+              <button type="button" className="btn-ghost" onClick={onClose}>
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="btn-accent"
+                disabled={working || !batchText.trim()}
+              >
+                {working ? (
+                  <>
+                    <Loader2 size={15} className="spin" />
+                    Importing Batch…
+                  </>
+                ) : (
+                  'Import All Links'
                 )}
               </button>
             </div>

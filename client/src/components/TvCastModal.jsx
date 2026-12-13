@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
-import { Check, Copy, ExternalLink, RefreshCw, Tv, Wifi, X } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Check, Copy, ExternalLink, QrCode, RefreshCw, Tv, Wifi, X } from 'lucide-react';
 import { api } from '../lib/api.js';
+import { qrToSvgDataUri } from '../lib/qr-svg.js';
 
 export default function TvCastModal({ open, onClose, onNotify = null }) {
   const [info, setInfo] = useState(null);
@@ -28,6 +29,13 @@ export default function TvCastModal({ open, onClose, onNotify = null }) {
   const primaryTvUrl = info?.tvLanUrls?.[0] || info?.tvLocalUrl || `${window.location.origin}/tv`;
   const localTvUrl = info?.tvLocalUrl || `${window.location.origin}/tv`;
   const allLanTvUrls = info?.tvLanUrls || [];
+  const qrSrc = useMemo(() => {
+    try {
+      return primaryTvUrl ? qrToSvgDataUri(primaryTvUrl) : '';
+    } catch {
+      return '';
+    }
+  }, [primaryTvUrl]);
 
   const copyUrl = async (url) => {
     try {
@@ -75,12 +83,25 @@ export default function TvCastModal({ open, onClose, onNotify = null }) {
             </button>
           </div>
 
-          <div className="tv-url-hero">
-            <code className="tv-url-code">{primaryTvUrl}</code>
-            <button type="button" className="btn-accent btn-sm" onClick={() => copyUrl(primaryTvUrl)}>
-              {copiedUrl === primaryTvUrl ? <Check size={14} /> : <Copy size={14} />}
-              {copiedUrl === primaryTvUrl ? 'Copied' : 'Copy'}
-            </button>
+          <div className="tv-url-qr-layout">
+            {qrSrc && (
+              <div className="qr-badge-box" title="Scan with your phone, tablet, or Smart TV camera">
+                <img src={qrSrc} alt="Scan to open Party TV Stage" width={112} height={112} />
+                <span><QrCode size={11} /> Scan to Open</span>
+              </div>
+            )}
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div className="tv-url-hero">
+                <code className="tv-url-code">{primaryTvUrl}</code>
+                <button type="button" className="btn-accent btn-sm" onClick={() => copyUrl(primaryTvUrl)}>
+                  {copiedUrl === primaryTvUrl ? <Check size={14} /> : <Copy size={14} />}
+                  {copiedUrl === primaryTvUrl ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+              <p className="studio-hint" style={{ marginTop: 8 }}>
+                Point any phone or tablet camera on the same Wi-Fi at the QR code to launch the live-synced Party Karaoke screen instantly!
+              </p>
+            </div>
           </div>
 
           {allLanTvUrls.length > 1 && (

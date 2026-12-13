@@ -1,13 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  Bookmark,
   Check,
+  Copy,
   Download,
   ExternalLink,
+  Image as ImageIcon,
   Music2,
   Pencil,
   Play,
+  Repeat,
   RotateCcw,
+  Search,
   Sparkles,
   Upload,
   Wand2,
@@ -119,14 +124,40 @@ export default function KaraokeStage({
   onTapCancel,
   onBackdropChange,
   onFontScaleChange,
+  onLoopSection = null,
+  onTogglePinCue = null,
+  onCopyLyric = null,
+  onOpenPosterWithPinned = null,
 }) {
   const listRef = useRef(null);
   const lineRefs = useRef(new Map());
   const userScrollLockUntil = useRef(0);
   const lastScrolledIdx = useRef(-99);
   const [hoverScroll, setHoverScroll] = useState(false);
+  const [lyricFilterOpen, setLyricFilterOpen] = useState(false);
+  const [lyricFilter, setLyricFilter] = useState('');
 
   const cues = song?.cues || [];
+  const pinnedSet = useMemo(() => new Set(song?.pinnedCueIds || []), [song?.pinnedCueIds]);
+  const sectionJumpList = useMemo(() => {
+    const groups = [];
+    for (let i = 0; i < cues.length; i++) {
+      const c = cues[i];
+      if (!c.section) continue;
+      const last = groups[groups.length - 1];
+      if (!last || last.label !== c.section) {
+        groups.push({
+          label: c.section,
+          startMs: c.startMs,
+          endMs: c.endMs,
+          firstIdx: i,
+        });
+      } else {
+        last.endMs = Math.max(last.endMs, c.endMs);
+      }
+    }
+    return groups;
+  }, [cues]);
   const activeCue = activeIdx >= 0 ? cues[activeIdx] : null;
   const nextCue = nextIdx >= 0 ? cues[nextIdx] : null;
   const lyricMotion = mood?.stage?.lyricMotion || 'silk';
@@ -182,10 +213,12 @@ export default function KaraokeStage({
     });
   }, [targetScrollIdx, viewMode, tapSync.active]);
 
-  // Reset scroll index on song change
+  // Reset scroll index & inline lyric search on song change
   useEffect(() => {
     lastScrolledIdx.current = -99;
     userScrollLockUntil.current = 0;
+    setLyricFilter('');
+    setLyricFilterOpen(false);
     if (listRef.current) {
       listRef.current.scrollTo({ top: 0, behavior: 'auto' });
     }
@@ -578,7 +611,110 @@ export default function KaraokeStage({
             {primaryTrack === 'phonetic' && (
               <span className="track-mode-hint">Read in English to sound like the vocals</span>
             )}
+
+            <div className="lyrics-top-tools">
+              {pinnedSet.size > 0 && onOpenPosterWithPinned && (
+                <button
+                  type="button"
+                  className="chip-mini active"
+                  onClick={() => onOpenPosterWithPinned([...pinnedSet])}
+                  title="Open Quote Poster Studio with your pinned favorite lines"
+                >
+                  <ImageIcon size={11} />
+                  <span>{pinnedSet.size} pinned · Poster</span>
+                </button>
+              )}
+              {cues.length > 0 && (
+                <button
+                  type="button"
+                  className={`icon-btn ${lyricFilterOpen ? 'is-active' : ''}`}
+                  onClick={() => {
+                    setLyricFilterOpen((v) => {
+                      if (v) setLyricFilter('');
+                      return !v;
+                    });
+                  }}
+                  title="Search lyrics in this song"
+                >
+                  <Search size={13} />
+                </button>
+              )}
+            </div>
           </div>
+
+          {/* Section Jump & Chorus Loop Bar */}
+          {sectionJumpList.length > 1 && !tapSync.active && (
+            <div className="section-jump-bar" aria-label="Jump to song section">
+              {sectionJumpList.map((sec, i) => {
+                const isCur = activeCue?.section === sec.label && activeIdx >= sec.firstIdx;
+                return (
+                  <button
+                    key={`${sec.label}-${i}`}
+                    type="button"
+                    className={`section-jump-pill ${isCur ? 'is-active' : ''}`}
+                    title="Click to jump · Shift+Click to loop this entire section"
+                    onClick={(e) => {
+                      if (e.shiftKey && onLoopSection) {
+                        onLoopSection(sec.startMs / 1000, sec.endMs / 1000, sec.label);
+                      } else {
+                        onSeekMs(sec.startMs);
+                      }
+                    }}
+                  >
+                    <span>{sec.label}</span>
+                    {onLoopSection && (
+                      <span
+                        role="button"
+                        tabIndex={-1}
+                        className="section-loop-btn"
+                        title={`Practice loop ${sec.label}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onLoopSection(sec.startMs / 1000, sec.endMs / 1000, sec.label);
+                        }}
+                      >
+                        <Repeat size={10} />
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Inline Lyric Filter / Quick Jump */}
+          {lyricFilterOpen && cues.length > 0 && (
+            <div className="lyric-inline-search">
+              <Search size={13} />
+              <input
+                type="text"
+                value={lyricFilter}
+                onChange={(e) => setLyricFilter(e.target.value)}
+                placeholder="Jump to a lyric phrase in this song…"
+                autoFocus
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    setLyricFilter('');
+                    setLyricFilterOpen(false);
+                  }
+                  if (e.key === 'Enter' && lyricFilter.trim()) {
+                    const q = lyricFilter.trim().toLowerCase();
+                    const hit = cues.find(
+                      (c) =>
+                        primaryTextFor(c).toLowerCase().includes(q) ||
+                        secondaryTextFor(c).toLowerCase().includes(q)
+                    );
+                    if (hit) onSeekMs(hit.startMs);
+                  }
+                }}
+              />
+              {lyricFilter && (
+                <button type="button" className="clear-x" onClick={() => setLyricFilter('')}>
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+          )}
 
           {/* Tap-to-Sync Interactive Strip */}
           {tapSync.active && (
@@ -721,10 +857,19 @@ export default function KaraokeStage({
 
                   const pText = primaryTextFor(cue);
                   const sText = secondaryTextFor(cue);
+                  const filterQ = lyricFilter.trim().toLowerCase();
+                  if (
+                    filterQ &&
+                    !pText.toLowerCase().includes(filterQ) &&
+                    !sText.toLowerCase().includes(filterQ)
+                  ) {
+                    return null;
+                  }
+                  const isPinned = pinnedSet.has(cue.id);
 
                   return (
                     <React.Fragment key={cue.id}>
-                      {showSectionHeader && (
+                      {showSectionHeader && !filterQ && (
                         <div
                           className={`lyric-section-divider intensity-${cue.intensity || 'normal'} ${
                             activeCue?.section === cue.section ? 'is-current-section' : ''
@@ -734,46 +879,74 @@ export default function KaraokeStage({
                           <span className="sec-rule" />
                         </div>
                       )}
-                      <button
-                        type="button"
+                      <div
                         ref={(el) => {
                           if (el) lineRefs.current.set(idx, el);
                           else lineRefs.current.delete(idx);
                         }}
-                        className={`lyric-cue-btn ${depthClass} status-${status} intensity-${cue.intensity || 'normal'} ${
-                          isTapTarget ? 'tap-target' : ''
-                        }`}
-                        onClick={() => {
-                          if (tapSync.active) {
-                            onTapStamp();
-                          } else {
-                            onSeekMs(cue.startMs);
-                          }
-                        }}
+                        className={`lyric-cue-row ${isPinned ? 'is-pinned' : ''}`}
                       >
-                        <span className="lyric-time-tag">{formatTime(cue.startMs / 1000)}</span>
-                        <span className="lyric-text-stack">
-                          <KaraokeLine
-                            cue={cue}
-                            text={pText}
-                            isOriginal={primaryTrack === 'original'}
-                            langCode={
-                              primaryTrack.startsWith('lang:')
-                                ? primaryTrack.slice(5)
-                                : song.sourceLanguage
+                        <button
+                          type="button"
+                          className={`lyric-cue-btn ${depthClass} status-${status} intensity-${cue.intensity || 'normal'} ${
+                            isTapTarget ? 'tap-target' : ''
+                          } ${filterQ ? 'is-filter-hit' : ''}`}
+                          onClick={() => {
+                            if (tapSync.active) {
+                              onTapStamp();
+                            } else {
+                              onSeekMs(cue.startMs);
                             }
-                            status={status}
-                            nowMs={nowMs}
-                            lyricMotion={lyricMotion}
-                            variant="stage"
-                          />
-                          {sText && (
-                            <span className={`lyric-sub-line status-${status}`}>
-                              {sText}
-                            </span>
-                          )}
-                        </span>
-                      </button>
+                          }}
+                        >
+                          <span className="lyric-time-tag">{formatTime(cue.startMs / 1000)}</span>
+                          <span className="lyric-text-stack">
+                            <KaraokeLine
+                              cue={cue}
+                              text={pText}
+                              isOriginal={primaryTrack === 'original'}
+                              langCode={
+                                primaryTrack.startsWith('lang:')
+                                  ? primaryTrack.slice(5)
+                                  : song.sourceLanguage
+                              }
+                              status={status}
+                              nowMs={nowMs}
+                              lyricMotion={lyricMotion}
+                              variant="stage"
+                            />
+                            {sText && (
+                              <span className={`lyric-sub-line status-${status}`}>
+                                {sText}
+                              </span>
+                            )}
+                          </span>
+                        </button>
+                        {!tapSync.active && (
+                          <div className="lyric-line-actions">
+                            {onTogglePinCue && (
+                              <button
+                                type="button"
+                                className={`lyric-act-btn ${isPinned ? 'is-pinned' : ''}`}
+                                title={isPinned ? 'Unpin favorite line' : 'Pin favorite line'}
+                                onClick={() => onTogglePinCue(cue.id)}
+                              >
+                                <Bookmark size={13} fill={isPinned ? 'currentColor' : 'none'} />
+                              </button>
+                            )}
+                            {onCopyLyric && (
+                              <button
+                                type="button"
+                                className="lyric-act-btn"
+                                title="Copy lyric line"
+                                onClick={() => onCopyLyric(sText ? `${pText}\n${sText}` : pText)}
+                              >
+                                <Copy size={13} />
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
                     </React.Fragment>
                   );
                 })}

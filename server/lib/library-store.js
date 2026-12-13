@@ -760,6 +760,141 @@ export function mergeSyncState(remoteState = {}) {
 }
 
 // ---------------------------------------------------------------------------
+// Library Health, Duplicate Detection & Listening Insights Analytics
+// ---------------------------------------------------------------------------
+
+function normalizeMatchKey(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/\([^)]*(?:official|lyric|video|audio|hd|4k|remaster|feat|ft\.)[^)]*\)/gi, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+export function analyzeLibraryHealth() {
+  const db = readDb();
+  const songs = db.songs || [];
+  const playlists = db.playlists || [];
+
+  let totalPlays = 0;
+  let totalDurationSec = 0;
+  let estimatedListeningSec = 0;
+  let syncedCount = 0;
+  let translatedCount = 0;
+  let stemsCount = 0;
+  let favoriteCount = 0;
+  let withAudioCount = 0;
+
+  const missingLyricsIds = [];
+  const missingAudioIds = [];
+  const artistMap = new Map();
+  const moodMap = new Map();
+  const sourceMap = { suno: 0, youtube: 0, local: 0, paste: 0 };
+  const extKeyGroups = new Map();
+  const nameKeyGroups = new Map();
+
+  for (const s of songs) {
+    const plays = Math.max(0, Number(s.playCount) || 0);
+    const dur = Math.max(0, Number(s.durationSec) || 0);
+    totalPlays += plays;
+    totalDurationSec += dur;
+    estimatedListeningSec += plays * (dur > 0 ? dur : 180);
+
+    if (s.favorite) favoriteCount++;
+    if (s.audioUrl || s.audioFile) withAudioCount++;
+    else missingAudioIds.push(s.id);
+
+    const hasCues = Array.isArray(s.cues) && s.cues.length > 0;
+    const isSynced = hasCues && s.timingSource && s.timingSource !== 'none' && s.timingSource !== 'bpm';
+    if (isSynced) syncedCount++;
+    if (!hasCues || s.timingSource === 'bpm' || s.timingSource === 'none') {
+      missingLyricsIds.push(s.id);
+    }
+
+    const trackKeys = Object.keys(s.tracks || {}).filter(
+      (k) => s.tracks[k] && Object.keys(s.tracks[k]).length > 0
+    );
+    if (trackKeys.length > 0) translatedCount++;
+    if (s.stems?.instrumentalUrl && s.stems?.vocalsUrl) stemsCount++;
+
+    const src = s.source in sourceMap ? s.source : 'local';
+    sourceMap[src]++;
+
+    const artist = String(s.artist || '').trim() || 'Unknown Artist';
+    const curArt = artistMap.get(artist) || { artist, songs: 0, plays: 0 };
+    curArt.songs++;
+    curArt.plays += plays;
+    artistMap.set(artist, curArt);
+
+    const moodLabel = s.mood?.label || 'Dreamy Synth';
+    const moodAccent = s.mood?.palette?.accent || '#ff8cc6';
+    const curMood = moodMap.get(moodLabel) || { label: moodLabel, accent: moodAccent, count: 0, plays: 0 };
+    curMood.count++;
+    curMood.plays += plays;
+    moodMap.set(moodLabel, curMood);
+
+    if (s.externalId) {
+      const ek = `${s.source}:${s.externalId}`;
+      if (!extKeyGroups.has(ek)) extKeyGroups.set(ek, []);
+      extKeyGroups.get(ek).push(summarizeSong(s));
+    }
+    const nk = `${normalizeMatchKey(s.title)}|${normalizeMatchKey(s.artist)}`;
+    if (nk.length > 3) {
+      if (!nameKeyGroups.has(nk)) nameKeyGroups.set(nk, []);
+      nameKeyGroups.get(nk).push(summarizeSong(s));
+    }
+  }
+
+  const seenDupPairs = new Set();
+  const duplicates = [];
+  for (const [reason, map] of [
+    ['Same source ID', extKeyGroups],
+    ['Same title & artist', nameKeyGroups],
+  ]) {
+    for (const group of map.values()) {
+      if (group.length < 2) continue;
+      const sig = group.map((x) => x.id).sort().join(',');
+      if (seenDupPairs.has(sig)) continue;
+      seenDupPairs.add(sig);
+      duplicates.push({ reason, songs: group });
+    }
+  }
+
+  const topSongs = [...songs]
+    .filter((s) => (s.playCount || 0) > 0)
+    .sort((a, b) => (b.playCount || 0) - (a.playCount || 0) || (b.lastPlayedAt || 0) - (a.lastPlayedAt || 0))
+    .slice(0, 10)
+    .map(summarizeSong);
+
+  const topArtists = [...artistMap.values()]
+    .sort((a, b) => b.plays - a.plays || b.songs - a.songs)
+    .slice(0, 8);
+
+  const moodBreakdown = [...moodMap.values()].sort((a, b) => b.count - a.count || b.plays - a.plays);
+
+  return {
+    totalSongs: songs.length,
+    totalPlaylists: playlists.length,
+    totalPlays,
+    totalDurationSec: Math.round(totalDurationSec),
+    estimatedListeningSec: Math.round(estimatedListeningSec),
+    syncedCount,
+    withAudioCount,
+    translatedCount,
+    stemsCount,
+    favoriteCount,
+    missingLyricsIds,
+    missingAudioIds,
+    sources: sourceMap,
+    topSongs,
+    topArtists,
+    moodBreakdown,
+    duplicates,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Classic LRC / SRT exports
 // ---------------------------------------------------------------------------
 

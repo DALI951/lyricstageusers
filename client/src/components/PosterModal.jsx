@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Download, Image as ImageIcon, X } from 'lucide-react';
+import { Bookmark, Check, Copy, Download, Image as ImageIcon, X } from 'lucide-react';
 import { resolveTrackText } from '../lib/karaoke.js';
-import { POSTER_FORMATS, renderLyricPoster } from '../lib/poster-export.js';
+import { POSTER_FORMATS, POSTER_STYLES, renderLyricPoster } from '../lib/poster-export.js';
 
 const RTL_RE = /[\u0591-\u07FF\uFB1D-\uFDFD\uFE70-\uFEFC]/;
 
@@ -12,21 +12,28 @@ export default function PosterModal({
   activeIdx,
   primaryTrack,
   secondaryTrack,
+  initialSelectedIds = null,
   onClose,
 }) {
   const cues = useMemo(() => song?.cues || [], [song?.cues]);
   const [selectedIds, setSelectedIds] = useState([]);
   const [format, setFormat] = useState('portrait');
+  const [cardStyle, setCardStyle] = useState('glow');
   const [showSecondary, setShowSecondary] = useState(true);
   const [showMoodBadge, setShowMoodBadge] = useState(true);
+  const [copiedImg, setCopiedImg] = useState(false);
   const canvasRef = useRef(null);
 
   useEffect(() => {
     if (!open || !cues.length) return;
+    if (Array.isArray(initialSelectedIds) && initialSelectedIds.length > 0) {
+      setSelectedIds(initialSelectedIds.slice(0, 4));
+      return;
+    }
     const start = Math.max(0, Math.min(cues.length - 1, activeIdx >= 0 ? activeIdx : 0));
     const init = cues.slice(start, start + Math.min(2, cues.length - start)).map((c) => c.id);
     setSelectedIds(init);
-  }, [open, song?.id, activeIdx, cues]);
+  }, [open, song?.id, activeIdx, cues, initialSelectedIds]);
 
   const selectedLines = useMemo(() => {
     const idSet = new Set(selectedIds);
@@ -55,10 +62,11 @@ export default function PosterModal({
         ? selectedLines
         : [{ primary: song.title || 'LyricStage', secondary: song.artist || '', isRtl: false }],
       format,
+      style: cardStyle,
       showSecondary,
       showMoodBadge,
     });
-  }, [open, song, mood, selectedLines, format, showSecondary, showMoodBadge]);
+  }, [open, song, mood, selectedLines, format, cardStyle, showSecondary, showMoodBadge]);
 
   if (!open || !song) return null;
 
@@ -81,6 +89,20 @@ export default function PosterModal({
     a.click();
   };
 
+  const handleCopyImage = async () => {
+    const canvas = canvasRef.current;
+    if (!canvas || typeof ClipboardItem === 'undefined' || !navigator.clipboard?.write) return;
+    try {
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+      if (!blob) return;
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+      setCopiedImg(true);
+      setTimeout(() => setCopiedImg(false), 2200);
+    } catch {
+      // Fallback gracefully if clipboard image write is blocked
+    }
+  };
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-card modal-poster" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
@@ -99,7 +121,7 @@ export default function PosterModal({
 
         <div className="poster-layout">
           <div className="poster-picker">
-            <div className="studio-quick-row" style={{ marginBottom: 10 }}>
+            <div className="studio-quick-row" style={{ marginBottom: 8 }}>
               {Object.entries(POSTER_FORMATS).map(([id, f]) => (
                 <button
                   key={id}
@@ -110,6 +132,28 @@ export default function PosterModal({
                   {f.label}
                 </button>
               ))}
+            </div>
+            <div className="studio-quick-row" style={{ marginBottom: 10 }}>
+              {Object.entries(POSTER_STYLES).map(([id, st]) => (
+                <button
+                  key={id}
+                  type="button"
+                  className={`chip-mini ${cardStyle === id ? 'active' : ''}`}
+                  onClick={() => setCardStyle(id)}
+                >
+                  {st.label}
+                </button>
+              ))}
+              {song?.pinnedCueIds?.length > 0 && (
+                <button
+                  type="button"
+                  className="chip-mini"
+                  onClick={() => setSelectedIds(song.pinnedCueIds.slice(0, 4))}
+                  title="Use your pinned favorite lyric lines"
+                >
+                  <Bookmark size={11} /> Use Pinned
+                </button>
+              )}
             </div>
             <div className="poster-toggles">
               <label className="checkbox-label">
@@ -143,14 +187,20 @@ export default function PosterModal({
             </div>
           </div>
 
-          <div className="poster-preview-col">
+            <div className="poster-preview-col">
             <div className="poster-canvas-frame">
               <canvas ref={canvasRef} className="poster-canvas" />
             </div>
-            <button type="button" className="btn-accent full-w" onClick={handleDownload}>
-              <Download size={15} />
-              Download HD PNG ({POSTER_FORMATS[format].w}×{POSTER_FORMATS[format].h})
-            </button>
+            <div style={{ display: 'flex', gap: 8, width: '100%' }}>
+              <button type="button" className="btn-accent" style={{ flex: 1, justifyContent: 'center' }} onClick={handleDownload}>
+                <Download size={15} />
+                Download PNG ({POSTER_FORMATS[format].w}×{POSTER_FORMATS[format].h})
+              </button>
+              <button type="button" className="btn-ghost" onClick={handleCopyImage} title="Copy PNG image straight to clipboard">
+                {copiedImg ? <Check size={15} /> : <Copy size={15} />}
+                {copiedImg ? 'Copied!' : 'Copy'}
+              </button>
+            </div>
           </div>
         </div>
       </div>

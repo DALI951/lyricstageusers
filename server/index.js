@@ -31,6 +31,7 @@ import {
   syncAccountVaultFromServer,
 } from './lib/auth-service.js';
 import {
+  analyzeLibraryHealth,
   createPlaylist,
   createSongId,
   deletePlaylist,
@@ -1062,6 +1063,9 @@ app.patch('/api/songs/:id', (req, res) => {
     patch.bpm = null;
   }
   if (typeof body.favorite === 'boolean') patch.favorite = body.favorite;
+  if (Array.isArray(body.pinnedCueIds)) {
+    patch.pinnedCueIds = [...new Set(body.pinnedCueIds.map((x) => Number(x)).filter(Number.isFinite))].slice(0, 40);
+  }
   if (typeof body.syncOffsetMs === 'number' && Number.isFinite(body.syncOffsetMs)) {
     patch.syncOffsetMs = Math.max(-15000, Math.min(15000, Math.round(body.syncOffsetMs)));
   }
@@ -1663,6 +1667,59 @@ app.get('/api/library/backup', (_req, res) => {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="lyricstage-backup-${stamp}.json"`);
   res.send(JSON.stringify(backup, null, 2));
+});
+
+app.get('/api/library/health', (_req, res) => {
+  res.json({ ok: true, ...analyzeLibraryHealth() });
+});
+
+app.post('/api/library/batch-fetch-lyrics', requireLocalOnly, async (req, res) => {
+  const limit = Math.max(1, Math.min(25, Number(req.body?.limit) || 15));
+  const health = analyzeLibraryHealth();
+  const targetIds = health.missingLyricsIds.slice(0, limit);
+  let checked = 0;
+  let matched = 0;
+  let synced = 0;
+  const updatedIds = [];
+
+  for (const id of targetIds) {
+    const song = getSong(id);
+    if (!song) continue;
+    checked++;
+    try {
+      const audioPath = song.audioFile ? getMediaFilePath(song.id, song.audioFile) : '';
+      const result = await resolveLocalTrackLyrics({
+        audioPath: audioPath && fs.existsSync(audioPath) ? audioPath : '',
+        title: song.title || '',
+        artist: song.artist || '',
+        durationSec: song.durationSec || 0,
+      });
+      if (!result?.found || (!result.cues?.length && !result.rawLyrics)) continue;
+      const betterArtist =
+        result.artist && (!song.artist || /^local track$|^unknown$/i.test(song.artist))
+          ? result.artist
+          : song.artist;
+      updateSong(song.id, {
+        artist: betterArtist,
+        rawLyrics: result.rawLyrics || song.rawLyrics,
+        cues: result.cues?.length ? result.cues : song.cues,
+        timingSource: result.timingSource || song.timingSource,
+        syncConfidence: result.synced ? 0.92 : song.syncConfidence,
+        durationSec: song.durationSec || result.durationSec || 0,
+      });
+      matched++;
+      if (result.synced) synced++;
+      updatedIds.push(song.id);
+    } catch {
+      // continue to next song
+    }
+  }
+
+  if (updatedIds.length > 0) {
+    broadcastEvent('library_changed', { reason: 'batch_lyrics', updated: updatedIds.length });
+    scheduleCloudSync('batch-fetch-lyrics');
+  }
+  res.json({ ok: true, checked, matched, synced, updatedIds });
 });
 
 app.post('/api/library/restore', requireLocalOnly, (req, res) => {

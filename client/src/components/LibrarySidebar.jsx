@@ -22,6 +22,8 @@ const FILTERS = [
   { id: 'youtube', label: 'YT' },
   { id: 'local', label: 'Local' },
   { id: 'fav', label: '★' },
+  { id: 'synced', label: 'Synced' },
+  { id: 'nolyrics', label: 'No Lyrics' },
 ];
 
 const SORT_OPTIONS = [
@@ -58,6 +60,7 @@ export default function LibrarySidebar({
 }) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('all');
+  const [moodFilter, setMoodFilter] = useState('all');
   const [sortBy, setSortBy] = useState('recent');
   const [creatingPl, setCreatingPl] = useState(false);
   const [plName, setPlName] = useState('');
@@ -72,8 +75,19 @@ export default function LibrarySidebar({
     [playlists, activePlaylistId]
   );
 
+  const availableMoods = useMemo(() => {
+    const map = new Map();
+    for (const s of songs || []) {
+      const label = s.mood?.label;
+      if (label && !map.has(label)) {
+        map.set(label, s.mood?.palette?.accent || '#ff8cc6');
+      }
+    }
+    return [...map.entries()].map(([label, accent]) => ({ label, accent }));
+  }, [songs]);
+
   const canDragReorder = Boolean(
-    activePlaylist && onReorderPlaylist && !query.trim() && filter === 'all' && !selectMode
+    activePlaylist && onReorderPlaylist && !query.trim() && filter === 'all' && moodFilter === 'all' && !selectMode
   );
 
   const filtered = useMemo(() => {
@@ -91,6 +105,9 @@ export default function LibrarySidebar({
       if (filter === 'youtube' && s.source !== 'youtube') return false;
       if (filter === 'local' && s.source !== 'local' && s.source !== 'paste') return false;
       if (filter === 'fav' && !s.favorite) return false;
+      if (filter === 'synced' && (!s.cueCount || s.timingSource === 'bpm' || s.timingSource === 'none')) return false;
+      if (filter === 'nolyrics' && s.cueCount > 0 && s.timingSource !== 'bpm' && s.timingSource !== 'none') return false;
+      if (moodFilter !== 'all' && (s.mood?.label || '') !== moodFilter) return false;
       if (!q) return true;
       return (
         (s.title || '').toLowerCase().includes(q) ||
@@ -120,7 +137,7 @@ export default function LibrarySidebar({
       }
     }
     return list;
-  }, [songs, query, filter, sortBy, activePlaylist]);
+  }, [songs, query, filter, moodFilter, sortBy, activePlaylist]);
 
   const toggleSelectMode = () => {
     setSelectMode((v) => {
@@ -274,7 +291,6 @@ export default function LibrarySidebar({
       {!activePlaylist ? (
         <div className="sidebar-sort-row">
           <ArrowUpDown size={12} />
-          <span>Sort:</span>
           <select
             className="sidebar-sort-select"
             value={sortBy}
@@ -287,13 +303,45 @@ export default function LibrarySidebar({
               </option>
             ))}
           </select>
+          {availableMoods.length > 1 && (
+            <select
+              className="sidebar-sort-select"
+              value={moodFilter}
+              onChange={(e) => setMoodFilter(e.target.value)}
+              aria-label="Filter by mood"
+              style={{ marginLeft: 'auto' }}
+            >
+              <option value="all">All Moods</option>
+              {availableMoods.map((m) => (
+                <option key={m.label} value={m.label}>
+                  {m.label}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
-      ) : canDragReorder && filtered.length > 1 ? (
+      ) : (
         <div className="sidebar-sort-row">
-          <GripVertical size={12} />
-          <span>Drag songs to reorder playlist</span>
+          {canDragReorder && filtered.length > 1 ? (
+            <>
+              <GripVertical size={12} />
+              <span>Drag to reorder</span>
+            </>
+          ) : (
+            <span>{filtered.length} tracks in playlist</span>
+          )}
+          {filtered.length > 0 && onPlaySong && (
+            <button
+              type="button"
+              className="btn-accent btn-xs"
+              style={{ marginLeft: 'auto' }}
+              onClick={() => onPlaySong(filtered[0].id)}
+            >
+              <Play size={11} fill="currentColor" /> Play All
+            </button>
+          )}
         </div>
-      ) : null}
+      )}
 
       {selectMode && (
         <div className="sidebar-batch-bar">

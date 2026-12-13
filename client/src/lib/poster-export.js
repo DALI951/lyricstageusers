@@ -46,11 +46,18 @@ export const POSTER_FORMATS = {
   square: { label: '1:1 Square', w: 1080, h: 1080 },
 };
 
+export const POSTER_STYLES = {
+  glow: { label: 'Neon Glass' },
+  editorial: { label: 'Editorial Vinyl' },
+  obsidian: { label: 'Obsidian Minimal' },
+};
+
 export async function renderLyricPoster(canvas, {
   song,
   mood,
   lines = [], // [{ primary, secondary, isRtl }]
   format = 'portrait',
+  style = 'glow',
   showSecondary = true,
   showMoodBadge = true,
 }) {
@@ -67,19 +74,29 @@ export async function renderLyricPoster(canvas, {
   const accent = pal.accent || '#ff8cc6';
   const lit = pal.lit || '#ffe6f3';
 
-  // Deep base gradient
+  // Deep base gradient (adapts to chosen card style!)
   const baseGrad = ctx.createLinearGradient(0, 0, w, h);
-  baseGrad.addColorStop(0, bgMid);
-  baseGrad.addColorStop(0.55, bgDeep);
-  baseGrad.addColorStop(1, '#050408');
+  if (style === 'obsidian') {
+    baseGrad.addColorStop(0, '#09090d');
+    baseGrad.addColorStop(0.55, '#050508');
+    baseGrad.addColorStop(1, '#020204');
+  } else if (style === 'editorial') {
+    baseGrad.addColorStop(0, bgDeep);
+    baseGrad.addColorStop(0.5, '#140c18');
+    baseGrad.addColorStop(1, '#09050b');
+  } else {
+    baseGrad.addColorStop(0, bgMid);
+    baseGrad.addColorStop(0.55, bgDeep);
+    baseGrad.addColorStop(1, '#050408');
+  }
   ctx.fillStyle = baseGrad;
   ctx.fillRect(0, 0, w, h);
 
   // Ambient cover blur
   const cover = await loadImage(song?.coverUrl);
-  if (cover) {
+  if (cover && style !== 'obsidian') {
     ctx.save();
-    ctx.globalAlpha = 0.22;
+    ctx.globalAlpha = style === 'editorial' ? 0.14 : 0.22;
     ctx.filter = 'blur(54px) saturate(1.4)';
     drawRoundedImage(ctx, cover, -80, -80, w + 160, h + 160, 0);
     ctx.restore();
@@ -98,8 +115,15 @@ export async function renderLyricPoster(canvas, {
     ctx.fill();
     ctx.restore();
   };
-  drawOrb(w * 0.18, h * 0.16, w * 0.62, orb1, 0.34);
-  drawOrb(w * 0.85, h * 0.82, w * 0.68, orb2, 0.3);
+  if (style === 'obsidian') {
+    drawOrb(w * 0.5, h * 0.2, w * 0.55, accent, 0.12);
+  } else if (style === 'editorial') {
+    drawOrb(w * 0.82, h * 0.18, w * 0.52, orb1, 0.22);
+    drawOrb(w * 0.2, h * 0.86, w * 0.52, orb2, 0.18);
+  } else {
+    drawOrb(w * 0.18, h * 0.16, w * 0.62, orb1, 0.34);
+    drawOrb(w * 0.85, h * 0.82, w * 0.68, orb2, 0.3);
+  }
 
   // Vignette
   const vig = ctx.createRadialGradient(w * 0.5, h * 0.45, w * 0.15, w * 0.5, h * 0.5, h * 0.82);
@@ -111,11 +135,16 @@ export async function renderLyricPoster(canvas, {
   // Subtle inner frame glass border
   const pad = 76;
   ctx.save();
-  ctx.fillStyle = 'rgba(12, 10, 18, 0.44)';
-  ctx.strokeStyle = 'rgba(255,255,255,0.14)';
-  ctx.lineWidth = 2;
+  ctx.fillStyle =
+    style === 'obsidian'
+      ? 'rgba(18, 18, 22, 0.82)'
+      : style === 'editorial'
+        ? 'rgba(14, 10, 20, 0.68)'
+        : 'rgba(12, 10, 18, 0.44)';
+  ctx.strokeStyle = style === 'editorial' ? accent : 'rgba(255,255,255,0.14)';
+  ctx.lineWidth = style === 'editorial' ? 2.5 : 2;
   ctx.beginPath();
-  ctx.roundRect(pad, pad, w - pad * 2, h - pad * 2, 48);
+  ctx.roundRect(pad, pad, w - pad * 2, h - pad * 2, style === 'editorial' ? 24 : 48);
   ctx.fill();
   ctx.stroke();
   ctx.restore();

@@ -29,6 +29,9 @@ export default function AudioStudioDrawer({
   eqGains,
   eqPreset,
   reverbMix,
+  stereoWidth = 1.0,
+  loudnessNorm = false,
+  crossfadeSec = 0,
   pitchSemitones,
   loopA,
   loopB,
@@ -44,6 +47,9 @@ export default function AudioStudioDrawer({
   onEqBandChange,
   onSelectEqPreset,
   onReverbChange,
+  onStereoWidthChange = null,
+  onLoudnessNormChange = null,
+  onCrossfadeChange = null,
   onPitchChange,
   onSetLoopA,
   onSetLoopB,
@@ -53,6 +59,16 @@ export default function AudioStudioDrawer({
   const [micOn, setMicOn] = useState(false);
   const [micErr, setMicErr] = useState('');
   const [reading, setReading] = useState({ active: false, label: '—', hz: 0, cents: 0, level: 0 });
+  const [practiceStats, setPracticeStats] = useState({
+    samples: 0,
+    inTune: 0,
+    streak: 0,
+    bestStreak: 0,
+    minHz: 0,
+    minLabel: '',
+    maxHz: 0,
+    maxLabel: '',
+  });
   const monitorRef = useRef(null);
 
   useEffect(() => {
@@ -78,7 +94,25 @@ export default function AudioStudioDrawer({
     }
     try {
       if (!monitorRef.current) monitorRef.current = new MicPitchMonitor();
-      await monitorRef.current.start((r) => setReading(r));
+      await monitorRef.current.start((r) => {
+        setReading(r);
+        if (r?.active && r.hz >= 75 && r.hz <= 1050) {
+          const hit = Math.abs(r.cents) <= 18;
+          setPracticeStats((prev) => {
+            const nextStreak = hit ? prev.streak + 1 : 0;
+            return {
+              samples: prev.samples + 1,
+              inTune: prev.inTune + (hit ? 1 : 0),
+              streak: nextStreak,
+              bestStreak: Math.max(prev.bestStreak, nextStreak),
+              minHz: prev.minHz === 0 || r.hz < prev.minHz ? r.hz : prev.minHz,
+              minLabel: prev.minHz === 0 || r.hz < prev.minHz ? r.label : prev.minLabel,
+              maxHz: r.hz > prev.maxHz ? r.hz : prev.maxHz,
+              maxLabel: r.hz > prev.maxHz ? r.label : prev.maxLabel,
+            };
+          });
+        }
+      });
       setMicOn(true);
     } catch (err) {
       setMicErr(err?.message || 'Microphone access denied.');
@@ -383,6 +417,81 @@ export default function AudioStudioDrawer({
             <p className="studio-hint">Uses analog tape-style pitch scaling (`preservesPitch = false`).</p>
           </section>
 
+          {/* Mastering: Auto-Level Loudness, Stereo Width & Smooth Track Crossfade */}
+          <section className="studio-card">
+            <div className="sc-row-head">
+              <span className="sc-label">Smart Auto-Level &amp; Spatial Stage</span>
+              {onLoudnessNormChange && (
+                <button
+                  type="button"
+                  disabled={!hasHtmlAudio}
+                  className={`chip-mini ${loudnessNorm ? 'active' : ''}`}
+                  onClick={() => onLoudnessNormChange(!loudnessNorm)}
+                >
+                  {loudnessNorm ? 'Auto-Level: ON' : 'Auto-Level: OFF'}
+                </button>
+              )}
+            </div>
+            {onStereoWidthChange && (
+              <div style={{ marginTop: 8 }}>
+                <div className="sc-row-head" style={{ marginBottom: 4 }}>
+                  <span className="studio-hint" style={{ margin: 0 }}>Stereo Stage Width</span>
+                  <span className="mono-val">{Math.round(stereoWidth * 100)}%</span>
+                </div>
+                <input
+                  type="range"
+                  min="0"
+                  max="1.6"
+                  step="0.05"
+                  disabled={!hasHtmlAudio}
+                  value={stereoWidth}
+                  onChange={(e) => onStereoWidthChange(parseFloat(e.target.value))}
+                  className="studio-slider"
+                />
+                <div className="studio-quick-row">
+                  {[
+                    { label: 'Mono', v: 0 },
+                    { label: 'Natural', v: 1.0 },
+                    { label: 'Wide Concert', v: 1.45 },
+                  ].map((opt) => (
+                    <button
+                      key={opt.label}
+                      type="button"
+                      disabled={!hasHtmlAudio}
+                      className={`chip-mini ${Math.abs(stereoWidth - opt.v) < 0.06 ? 'active' : ''}`}
+                      onClick={() => onStereoWidthChange(opt.v)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            {onCrossfadeChange && (
+              <div style={{ marginTop: 12 }}>
+                <div className="sc-row-head" style={{ marginBottom: 4 }}>
+                  <span className="studio-hint" style={{ margin: 0 }}>Smooth Track Transition Fade</span>
+                  <span className="mono-val">{crossfadeSec > 0 ? `${crossfadeSec}s` : 'Off'}</span>
+                </div>
+                <div className="studio-quick-row">
+                  {[0, 2, 4, 6].map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      className={`chip-mini ${crossfadeSec === sec ? 'active' : ''}`}
+                      onClick={() => onCrossfadeChange(sec)}
+                    >
+                      {sec === 0 ? 'Off' : `${sec}s Fade`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            <p className="studio-hint">
+              Balances loud &amp; quiet tracks cleanly, widens stereo stage, and fades track changes. Settings persist automatically.
+            </p>
+          </section>
+
           {/* A-B Loop Practice */}
           <section className="studio-card">
             <div className="sc-row-head">
@@ -446,6 +555,41 @@ export default function AudioStudioDrawer({
                   <span>{reading.active ? `${reading.cents > 0 ? '+' : ''}${reading.cents}¢` : '100% local'}</span>
                   <span>+50¢</span>
                 </div>
+                {practiceStats.samples > 0 && (
+                  <div className="tuner-score-strip">
+                    <span>
+                      Pitch Stability:{' '}
+                      <strong>{Math.round((practiceStats.inTune / practiceStats.samples) * 100)}%</strong>
+                    </span>
+                    <span>
+                      Streak: <strong>{practiceStats.streak}</strong>
+                    </span>
+                    {practiceStats.minLabel && practiceStats.maxLabel && (
+                      <span>
+                        Range: <strong>{practiceStats.minLabel}–{practiceStats.maxLabel}</strong>
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      style={{ marginLeft: 'auto' }}
+                      onClick={() =>
+                        setPracticeStats({
+                          samples: 0,
+                          inTune: 0,
+                          streak: 0,
+                          bestStreak: 0,
+                          minHz: 0,
+                          minLabel: '',
+                          maxHz: 0,
+                          maxLabel: '',
+                        })
+                      }
+                    >
+                      Reset
+                    </button>
+                  </div>
+                )}
               </div>
             ) : (
               <p className="studio-hint">100% local Web Audio pitch detection — zero recording or upload.</p>

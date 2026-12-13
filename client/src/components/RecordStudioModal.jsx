@@ -43,7 +43,9 @@ export default function RecordStudioModal({
   const [recordElapsedSec, setRecordElapsedSec] = useState(0);
   const [backingPosSec, setBackingPosSec] = useState(0);
 
-  // Review & Mix state
+  // Review & Mix state + Multi-Take History (keep up to 5 takes to compare!)
+  const [takes, setTakes] = useState([]);
+  const [activeTakeIdx, setActiveTakeIdx] = useState(0);
   const [vocalGain, setVocalGain] = useState(1.0);
   const [backingGain, setBackingGain] = useState(0.8);
   const [previewPlaying, setPreviewPlaying] = useState(false);
@@ -114,6 +116,8 @@ export default function RecordStudioModal({
       setStatus('idle');
       setCountdownNum(0);
       setErrorMsg('');
+      setTakes([]);
+      setActiveTakeIdx(0);
     }
     return () => {
       stopPreview();
@@ -237,6 +241,20 @@ export default function RecordStudioModal({
           const decoded = await decodeCtx.decodeAudioData(ab);
           decodeCtx.close().catch(() => {});
           vocalBufferRef.current = decoded;
+          setTakes((prev) => {
+            const next = [
+              ...prev.slice(-4),
+              {
+                id: Date.now(),
+                label: `Take ${prev.length + 1}`,
+                durationSec: decoded.duration,
+                startOffset: recordStartOffsetRef.current,
+                buffer: decoded,
+              },
+            ];
+            setActiveTakeIdx(next.length - 1);
+            return next;
+          });
           setStatus('review');
           setPreviewSec(0);
         } catch (err) {
@@ -571,6 +589,26 @@ export default function RecordStudioModal({
                 {previewPlaying ? `${formatTime(previewSec)} playing` : 'Ready to export'}
               </span>
             </div>
+
+            {takes.length > 1 && (
+              <div className="studio-quick-row" style={{ marginBottom: 10 }}>
+                {takes.map((tk, idx) => (
+                  <button
+                    key={tk.id}
+                    type="button"
+                    className={`chip-mini ${activeTakeIdx === idx ? 'active' : ''}`}
+                    onClick={() => {
+                      stopPreview();
+                      setActiveTakeIdx(idx);
+                      vocalBufferRef.current = tk.buffer;
+                      recordStartOffsetRef.current = tk.startOffset;
+                    }}
+                  >
+                    {tk.label} ({formatTime(tk.durationSec)})
+                  </button>
+                ))}
+              </div>
+            )}
 
             <div className="rec-mix-sliders">
               <div>

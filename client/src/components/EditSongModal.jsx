@@ -67,6 +67,27 @@ export default function EditSongModal({ open, song, onClose, onUpdated }) {
     }
   };
 
+  const handleCleanMetadata = () => {
+    let rawT = title.trim();
+    let rawA = artist.trim();
+    // Strip common YouTube/download tags like (Official Music Video), [4K], [Lyrics]
+    rawT = rawT
+      .replace(/\s*[\(\[](?:official\s*(?:music\s*)?video|official\s*audio|lyric(?:s)?\s*video|lyrics?|mv|hd|4k|hq|audio|remastered|visualizer|explicit)[\)\]]/gi, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    // Split "Artist - Title" when artist is empty or generic
+    if ((!rawA || /^local track$|^unknown$/i.test(rawA)) && /\s[-–—]\s/.test(rawT)) {
+      const parts = rawT.split(/\s[-–—]\s/);
+      if (parts.length >= 2 && parts[0].trim() && parts.slice(1).join(' - ').trim()) {
+        rawA = parts[0].trim();
+        rawT = parts.slice(1).join(' - ').trim();
+      }
+    }
+    setTitle(rawT);
+    setArtist(rawA);
+    setFetchInfo('Cleaned title & artist metadata — click Save Changes to apply.');
+  };
+
   const handleSave = async (e) => {
     e.preventDefault();
     setSaving(true);
@@ -116,7 +137,17 @@ export default function EditSongModal({ open, song, onClose, onUpdated }) {
 
           <div className="field-row-3">
             <div>
-              <label className="field-label">Title</label>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+                <label className="field-label" style={{ marginBottom: 0 }}>Title</label>
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  onClick={handleCleanMetadata}
+                  title="Strip (Official Video) tags and split Artist - Title"
+                >
+                  <Sparkles size={11} /> Clean
+                </button>
+              </div>
               <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} required />
             </div>
             <div>

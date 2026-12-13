@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../models/song.dart';
@@ -47,6 +48,7 @@ class _HomeScreenState extends State<HomeScreen> {
   final Set<String> _selectedIds = {};
   bool _busyBatchDownload = false;
   bool _keepScreenOn = true;
+  bool _cinemaMode = false;
   bool _lastWakeLockApplied = false;
   final ValueNotifier<String?> _incomingShare = ValueNotifier<String?>(null);
 
@@ -863,7 +865,7 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
       builder: (_) => StatefulBuilder(
         builder: (ctx, setSheetState) => ListenableBuilder(
-          listenable: widget.player,
+          listenable: Listenable.merge([widget.player, widget.repo]),
           builder: (context, _) {
             final p = widget.player;
             final deck = p.playingSong;
@@ -906,10 +908,36 @@ class _HomeScreenState extends State<HomeScreen> {
                           label: Text('Repeat: ${p.repeatMode.name}'),
                           onPressed: p.cycleRepeat,
                         ),
-                        ActionChip(
-                          label: Text('${p.playbackRate}×'),
-                          onPressed: p.cycleSpeed,
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        const Icon(Icons.speed_rounded, size: 17),
+                        const SizedBox(width: 6),
+                        const Text(
+                          'Playback Speed',
+                          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
                         ),
+                        const Spacer(),
+                        Text(
+                          '${p.playbackRate}×',
+                          style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final spd in const [0.75, 0.85, 1.0, 1.15, 1.25])
+                          ChoiceChip(
+                            label: Text('$spd×', style: const TextStyle(fontSize: 11.5)),
+                            selected: (p.playbackRate - spd).abs() < 0.01,
+                            onSelected: (_) => p.setPlaybackRate(spd),
+                            visualDensity: VisualDensity.compact,
+                          ),
                       ],
                     ),
                     const SizedBox(height: 14),
@@ -1080,23 +1108,58 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                     ),
                     if (deck != null) ...[
+                      const SizedBox(height: 8),
                       Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          const Text('Lyric Offset: ', style: TextStyle(fontSize: 12.5)),
-                          TextButton(
-                            onPressed: () =>
-                                widget.repo.adjustSyncOffset(deck.id, deck.syncOffsetMs - 200),
-                            child: const Text('-0.2s'),
+                          const Icon(Icons.av_timer_rounded, size: 17),
+                          const SizedBox(width: 6),
+                          const Text(
+                            'Lyric Sync Offset',
+                            style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
                           ),
+                          const Spacer(),
                           Text(
-                            '${deck.syncOffsetMs >= 0 ? '+' : ''}${deck.syncOffsetMs}ms',
-                            style: const TextStyle(fontFamily: 'monospace'),
+                            '${deck.syncOffsetMs >= 0 ? '+' : ''}${deck.syncOffsetMs} ms',
+                            style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
                           ),
-                          TextButton(
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        alignment: WrapAlignment.center,
+                        children: [
+                          ActionChip(
+                            label: const Text('-0.5s', style: TextStyle(fontSize: 11.5)),
+                            visualDensity: VisualDensity.compact,
                             onPressed: () =>
-                                widget.repo.adjustSyncOffset(deck.id, deck.syncOffsetMs + 200),
-                            child: const Text('+0.2s'),
+                                widget.repo.adjustSyncOffset(deck.id, deck.syncOffsetMs - 500),
+                          ),
+                          ActionChip(
+                            label: const Text('-0.1s', style: TextStyle(fontSize: 11.5)),
+                            visualDensity: VisualDensity.compact,
+                            onPressed: () =>
+                                widget.repo.adjustSyncOffset(deck.id, deck.syncOffsetMs - 100),
+                          ),
+                          ActionChip(
+                            label: const Text('Reset 0', style: TextStyle(fontSize: 11.5)),
+                            visualDensity: VisualDensity.compact,
+                            onPressed: deck.syncOffsetMs == 0
+                                ? null
+                                : () => widget.repo.adjustSyncOffset(deck.id, 0),
+                          ),
+                          ActionChip(
+                            label: const Text('+0.1s', style: TextStyle(fontSize: 11.5)),
+                            visualDensity: VisualDensity.compact,
+                            onPressed: () =>
+                                widget.repo.adjustSyncOffset(deck.id, deck.syncOffsetMs + 100),
+                          ),
+                          ActionChip(
+                            label: const Text('+0.5s', style: TextStyle(fontSize: 11.5)),
+                            visualDensity: VisualDensity.compact,
+                            onPressed: () =>
+                                widget.repo.adjustSyncOffset(deck.id, deck.syncOffsetMs + 500),
                           ),
                         ],
                       ),
@@ -1165,8 +1228,10 @@ class _HomeScreenState extends State<HomeScreen> {
                   bottom: false,
                   child: Column(
                     children: [
-                      _buildTopBar(pal),
-                      if (_updateInfo?.hasUpdate == true && !_dismissedUpdate)
+                      if (!(_cinemaMode && _tab == 1)) _buildTopBar(pal),
+                      if (!(_cinemaMode && _tab == 1) &&
+                          _updateInfo?.hasUpdate == true &&
+                          !_dismissedUpdate)
                         Container(
                           margin: const EdgeInsets.fromLTRB(14, 0, 14, 6),
                           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
@@ -1240,13 +1305,17 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                       ),
                       if (deck != null) _buildSinglePlayerDock(pal, deck),
-                      NavigationBar(
+                      if (!(_cinemaMode && _tab == 1))
+                        NavigationBar(
                         height: 62,
                         backgroundColor: const Color(0xCC0D0714),
                         indicatorColor: pal.accent.withValues(alpha: 0.25),
                         selectedIndex: _tab,
                         onDestinationSelected: (i) {
-                          setState(() => _tab = i);
+                          setState(() {
+                            _tab = i;
+                            if (i != 1) _cinemaMode = false;
+                          });
                           _syncWakeLock();
                         },
                         destinations: const [
@@ -1316,6 +1385,11 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
           const Spacer(),
           IconButton(
+            tooltip: 'Listening Stats & Library Health',
+            icon: const Icon(Icons.bar_chart_rounded, size: 22),
+            onPressed: _showStatsSheet,
+          ),
+          IconButton(
             tooltip: 'Scan phone for MP3s (opt-in)',
             icon: const Icon(Icons.manage_search_rounded, size: 22),
             onPressed: _openScanPhone,
@@ -1329,10 +1403,10 @@ class _HomeScreenState extends State<HomeScreen> {
                   )
                 : Icon(
                     s.isCloudConfigured || s.isDriveBackupConfigured
-                        ? Icons.cloud_done
-                        : s.isPcPaired
-                            ? Icons.wifi
-                            : Icons.cloud_off,
+                            ? Icons.cloud_done
+                            : s.isPcPaired
+                                ? Icons.wifi
+                                : Icons.cloud_off,
                     size: 15,
                     color: s.hasAnySyncChannel
                         ? const Color(0xFF6EE7B7)
@@ -1342,12 +1416,12 @@ class _HomeScreenState extends State<HomeScreen> {
               s.busy
                   ? 'Syncing…'
                   : (s.isDriveBackupConfigured
-                      ? 'Drive'
-                      : s.isCloudConfigured
-                          ? 'Synced'
-                          : s.isPcPaired
-                              ? 'PC Wi-Fi'
-                              : 'Setup Sync'),
+                          ? 'Drive'
+                          : s.isCloudConfigured
+                              ? 'Synced'
+                              : s.isPcPaired
+                                  ? 'PC Wi-Fi'
+                                  : 'Setup Sync'),
               style: const TextStyle(fontSize: 11.5),
             ),
             onPressed: () {
@@ -1369,6 +1443,280 @@ class _HomeScreenState extends State<HomeScreen> {
             },
           ),
         ],
+      ),
+    );
+  }
+
+  void _showStatsSheet() {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF1A0D20),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (_) => DraggableScrollableSheet(
+        initialChildSize: 0.72,
+        minChildSize: 0.45,
+        maxChildSize: 0.92,
+        expand: false,
+        builder: (ctx, scrollCtrl) {
+          var batchFetching = false;
+          return StatefulBuilder(
+            builder: (ctx, setSheetState) {
+              final songs = widget.repo.songs;
+              final totalPlays = songs.fold<int>(0, (a, s) => a + s.playCount);
+              final synced = songs
+                  .where((s) =>
+                      s.cues.isNotEmpty &&
+                      s.timingSource != 'bpm' &&
+                      s.timingSource != 'none')
+                  .length;
+              final withAudio =
+                  songs.where((s) => widget.repo.hasLocalAudio(s)).length;
+              final missingLyrics = songs
+                  .where((s) =>
+                      s.cues.isEmpty ||
+                      s.timingSource == 'bpm' ||
+                      s.timingSource == 'none')
+                  .toList();
+              final estSec = songs.fold<double>(
+                0,
+                (a, s) =>
+                    a + s.playCount * (s.durationSec > 0 ? s.durationSec : 180),
+              );
+              final hrs = (estSec / 3600).floor();
+              final mins = ((estSec % 3600) / 60).floor();
+              final estLabel = hrs > 0 ? '${hrs}h ${mins}m' : '${mins}m';
+              final topSongs = [...songs]
+                  .where((s) => s.playCount > 0)
+                  .toList()
+                ..sort((a, b) => b.playCount.compareTo(a.playCount));
+              final artistMap = <String, ({int songs, int plays})>{};
+              for (final s in songs) {
+                final a = s.artist.trim().isNotEmpty ? s.artist.trim() : 'Unknown';
+                final prev = artistMap[a] ?? (songs: 0, plays: 0);
+                artistMap[a] = (songs: prev.songs + 1, plays: prev.plays + s.playCount);
+              }
+              final topArtists = artistMap.entries.toList()
+                ..sort((a, b) => b.value.plays != a.value.plays
+                    ? b.value.plays.compareTo(a.value.plays)
+                    : b.value.songs.compareTo(a.value.songs));
+
+              Widget statCard(String value, String label, IconData icon) => Expanded(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 10),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.06),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: Colors.white12),
+                      ),
+                      child: Column(
+                        children: [
+                          Icon(icon, size: 17, color: const Color(0xFFFF8CC6)),
+                          const SizedBox(height: 4),
+                          Text(value,
+                              style: const TextStyle(
+                                  fontSize: 17, fontWeight: FontWeight.w900)),
+                          Text(label,
+                              style: const TextStyle(
+                                  fontSize: 10.5, color: Color(0x99FFE0F0))),
+                        ],
+                      ),
+                    ),
+                  );
+
+              return SafeArea(
+                child: ListView(
+                  controller: scrollCtrl,
+                  padding: const EdgeInsets.fromLTRB(18, 14, 18, 28),
+                  children: [
+                    Row(
+                      children: [
+                        const Icon(Icons.bar_chart_rounded,
+                            color: Color(0xFFFF8CC6)),
+                        const SizedBox(width: 8),
+                        const Text(
+                          'Listening Stats & Health',
+                          style: TextStyle(
+                              fontSize: 17, fontWeight: FontWeight.w900),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                    Row(
+                      children: [
+                        statCard('${songs.length}', 'Tracks', Icons.music_note),
+                        const SizedBox(width: 8),
+                        statCard('$totalPlays', 'Plays', Icons.play_arrow_rounded),
+                        const SizedBox(width: 8),
+                        statCard(estLabel, 'Listened', Icons.schedule_rounded),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        statCard(
+                          songs.isEmpty
+                              ? '0%'
+                              : '${(synced * 100 / songs.length).round()}%',
+                          'Synced',
+                          Icons.lyrics_rounded,
+                        ),
+                        const SizedBox(width: 8),
+                        statCard(
+                          songs.isEmpty
+                              ? '0%'
+                              : '${(withAudio * 100 / songs.length).round()}%',
+                          'Offline Audio',
+                          Icons.offline_pin_rounded,
+                        ),
+                        const SizedBox(width: 8),
+                        statCard(
+                          '${songs.where((s) => s.favorite).length}',
+                          'Favorites',
+                          Icons.favorite_rounded,
+                        ),
+                      ],
+                    ),
+                    if (missingLyrics.isNotEmpty) ...[
+                      const SizedBox(height: 14),
+                      Container(
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.05),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: Colors.white12),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Text(
+                              '${missingLyrics.length} tracks missing synced lyrics',
+                              style: const TextStyle(fontWeight: FontWeight.w700),
+                            ),
+                            const SizedBox(height: 8),
+                            FilledButton.icon(
+                              onPressed: batchFetching
+                                  ? null
+                                  : () async {
+                                      setSheetState(() => batchFetching = true);
+                                      var ok = 0;
+                                      final batch = missingLyrics.take(12).toList();
+                                      for (final s in batch) {
+                                        try {
+                                          final res = await LyricsFetcher.resolveLocalTrackLyrics(
+                                            audioFile: widget.repo.getAudioFile(s),
+                                            title: s.title,
+                                            artist: s.artist,
+                                            durationSec: s.durationSec,
+                                          );
+                                          if (res != null && res.found && res.cues.isNotEmpty) {
+                                            await widget.repo.upsertSong(
+                                              s.copyWith(
+                                                rawLyrics: res.rawLyrics,
+                                                cues: res.cues,
+                                                timingSource: res.timingSource,
+                                                syncConfidence: res.synced ? 0.92 : null,
+                                              ),
+                                            );
+                                            ok++;
+                                          }
+                                        } catch (_) {}
+                                      }
+                                      if (ctx.mounted) {
+                                        setSheetState(() => batchFetching = false);
+                                      }
+                                      if (mounted) {
+                                        ScaffoldMessenger.of(context).showSnackBar(
+                                          SnackBar(
+                                            content: Text(
+                                              'Auto-fetched lyrics for $ok/${batch.length} songs!',
+                                            ),
+                                          ),
+                                        );
+                                      }
+                                    },
+                              icon: batchFetching
+                                  ? const SizedBox(
+                                      width: 15,
+                                      height: 15,
+                                      child: CircularProgressIndicator(strokeWidth: 2),
+                                    )
+                                  : const Icon(Icons.auto_awesome_rounded, size: 17),
+                              label: Text(
+                                batchFetching
+                                    ? 'Searching LRCLIB…'
+                                    : 'Auto-Fetch Missing Lyrics (Free)',
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                    if (topSongs.isNotEmpty) ...[
+                      const SizedBox(height: 16),
+                      const Text(
+                        'Top Played Songs',
+                        style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800),
+                      ),
+                      const SizedBox(height: 6),
+                      for (var i = 0; i < topSongs.take(6).length; i++)
+                        ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: CircleAvatar(
+                            radius: 14,
+                            backgroundColor: const Color(0x33FF8CC6),
+                            child: Text('#${i + 1}',
+                                style: const TextStyle(
+                                    fontSize: 11, fontWeight: FontWeight.w800)),
+                          ),
+                          title: Text(topSongs[i].title,
+                              maxLines: 1, overflow: TextOverflow.ellipsis),
+                          subtitle: Text(
+                            topSongs[i].artist.isNotEmpty
+                                ? topSongs[i].artist
+                                : topSongs[i].source.toUpperCase(),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          trailing: Text('${topSongs[i].playCount} plays',
+                              style: const TextStyle(
+                                  fontFamily: 'monospace', fontSize: 11.5)),
+                          onTap: () {
+                            Navigator.pop(ctx);
+                            widget.player.playSong(topSongs[i].id);
+                            setState(() => _tab = 1);
+                            _syncWakeLock();
+                          },
+                        ),
+                    ],
+                    if (topArtists.isNotEmpty) ...[
+                      const SizedBox(height: 12),
+                      const Text(
+                        'Top Artists',
+                        style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800),
+                      ),
+                      const SizedBox(height: 6),
+                      for (final e in topArtists.take(5))
+                        ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(e.key,
+                              maxLines: 1, overflow: TextOverflow.ellipsis),
+                          subtitle: Text('${e.value.songs} track${e.value.songs == 1 ? '' : 's'}'),
+                          trailing: Text('${e.value.plays} plays',
+                              style: const TextStyle(
+                                  fontFamily: 'monospace', fontSize: 11.5)),
+                        ),
+                    ],
+                  ],
+                ),
+              );
+            },
+          );
+        },
       ),
     );
   }
@@ -1520,6 +1868,16 @@ class _HomeScreenState extends State<HomeScreen> {
           return false;
         }
         if (_filter == 'fav' && !s.favorite) return false;
+        if (_filter == 'synced' &&
+            (s.cues.isEmpty || s.timingSource == 'bpm' || s.timingSource == 'none')) {
+          return false;
+        }
+        if (_filter == 'nolyrics' &&
+            s.cues.isNotEmpty &&
+            s.timingSource != 'bpm' &&
+            s.timingSource != 'none') {
+          return false;
+        }
         if (q.isEmpty) return true;
         return s.title.toLowerCase().contains(q) ||
             s.artist.toLowerCase().contains(q) ||
@@ -1533,6 +1891,16 @@ class _HomeScreenState extends State<HomeScreen> {
           return false;
         }
         if (_filter == 'fav' && !s.favorite) return false;
+        if (_filter == 'synced' &&
+            (s.cues.isEmpty || s.timingSource == 'bpm' || s.timingSource == 'none')) {
+          return false;
+        }
+        if (_filter == 'nolyrics' &&
+            s.cues.isNotEmpty &&
+            s.timingSource != 'bpm' &&
+            s.timingSource != 'none') {
+          return false;
+        }
         if (q.isEmpty) return true;
         return s.title.toLowerCase().contains(q) ||
             s.artist.toLowerCase().contains(q) ||
@@ -1768,6 +2136,8 @@ class _HomeScreenState extends State<HomeScreen> {
                   ('youtube', 'YouTube'),
                   ('local', 'Local'),
                   ('fav', '★ Fav'),
+                  ('synced', 'Synced'),
+                  ('nolyrics', 'No Lyrics'),
                 ])
                   Padding(
                     padding: const EdgeInsets.only(right: 6),
@@ -2074,8 +2444,51 @@ class _HomeScreenState extends State<HomeScreen> {
           .addPostFrameCallback((_) => _lyricsFocus.focus(idxInfo.activeIdx));
     }
 
+    // Extract distinct song sections for one-tap jump & long-press section looping
+    final sections = <({String label, int startMs, int endMs})>[];
+    for (final c in song.cues) {
+      if (c.section.trim().isEmpty) continue;
+      if (sections.isEmpty || sections.last.label != c.section) {
+        sections.add((label: c.section, startMs: c.startMs, endMs: c.endMs));
+      } else {
+        final prev = sections.removeLast();
+        sections.add((
+          label: prev.label,
+          startMs: prev.startMs,
+          endMs: c.endMs > prev.endMs ? c.endMs : prev.endMs,
+        ));
+      }
+    }
+
     return Column(
       children: [
+        if (_cinemaMode)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 6, 12, 4),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '${song.title}${song.artist.isNotEmpty ? ' · ${song.artist}' : ''}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w800,
+                      color: Color(0xDDFFE0F0),
+                    ),
+                  ),
+                ),
+                FilledButton.tonalIcon(
+                  onPressed: () => setState(() => _cinemaMode = false),
+                  icon: const Icon(Icons.fullscreen_exit_rounded, size: 16),
+                  label: const Text('Exit Cinema', style: TextStyle(fontSize: 11.5)),
+                  style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
+                ),
+              ],
+            ),
+          )
+        else
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
           child: Column(
@@ -2105,6 +2518,11 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                       ],
                     ),
+                  ),
+                  IconButton(
+                    tooltip: 'Cinema Fullscreen Lyrics',
+                    icon: const Icon(Icons.fullscreen_rounded, size: 22),
+                    onPressed: () => setState(() => _cinemaMode = true),
                   ),
                 ],
               ),
@@ -2380,6 +2798,49 @@ class _HomeScreenState extends State<HomeScreen> {
             ],
           ),
         ),
+        if (sections.length > 1)
+          SizedBox(
+            height: 36,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 3),
+              itemCount: sections.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 6),
+              itemBuilder: (_, idx) {
+                final sec = sections[idx];
+                return GestureDetector(
+                  onLongPress: () {
+                    final offsetSec = song.syncOffsetMs / 1000.0;
+                    final a = (sec.startMs / 1000.0 + offsetSec).clamp(0.0, 36000.0);
+                    final b = (sec.endMs / 1000.0 + offsetSec).clamp(a + 1.0, 36000.0);
+                    if (!isViewingPlaying) {
+                      widget.player.playSong(song.id, startSec: a);
+                    } else {
+                      widget.player.seekTo(a);
+                      if (!widget.player.isPlaying) widget.player.togglePlay();
+                    }
+                    widget.player.setLoopRange(a, b);
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text('Looping ${sec.label} (hold to loop, tap to jump)')),
+                    );
+                  },
+                  child: ActionChip(
+                    label: Text(sec.label, style: const TextStyle(fontSize: 11)),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () {
+                      final targetSec = ((sec.startMs + song.syncOffsetMs) / 1000.0).clamp(0.0, 36000.0);
+                      if (isViewingPlaying) {
+                        widget.player.seekTo(targetSec);
+                        if (!widget.player.isPlaying) widget.player.togglePlay();
+                      } else {
+                        widget.player.playSong(song.id, startSec: targetSec);
+                      }
+                    },
+                  ),
+                );
+              },
+            ),
+          ),
         const Divider(height: 1, color: Color(0x1FFFFFFF)),
         Expanded(
           child: song.cues.isEmpty
@@ -2454,6 +2915,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     return InkWell(
                       key: _lyricsFocus.keyFor(song.id, i),
                       borderRadius: BorderRadius.circular(12),
+                      onLongPress: () => _showLyricLineActions(song, cue, text, isViewingPlaying),
                       onTap: () {
                         final targetSec =
                             ((cue.startMs + song.syncOffsetMs) / 1000.0)
@@ -2505,6 +2967,99 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
         ),
       ],
+    );
+  }
+
+  void _showLyricLineActions(
+    SongRecord song,
+    LyricCue cue,
+    String text,
+    bool isViewingPlaying,
+  ) {
+    final secKey = widget.player.secondaryTrack;
+    final secText = secKey != 'none' && secKey != widget.player.primaryTrack
+        ? song.resolveTrackText(cue, secKey)
+        : '';
+    final targetSec =
+        ((cue.startMs + song.syncOffsetMs) / 1000.0).clamp(0.0, 36000.0);
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: const Color(0xFF1A0D20),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 14, 18, 8),
+              child: Text(
+                '“$text”',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w700,
+                  color: Color(0xFFFFB3DB),
+                ),
+              ),
+            ),
+            const Divider(height: 1, color: Color(0x1FFFFFFF)),
+            ListTile(
+              leading: const Icon(Icons.copy_rounded),
+              title: const Text('Copy Lyric Line'),
+              onTap: () {
+                Navigator.pop(ctx);
+                Clipboard.setData(ClipboardData(text: text));
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('Lyric line copied!')),
+                );
+              },
+            ),
+            if (secText.trim().isNotEmpty && secText.trim() != text.trim())
+              ListTile(
+                leading: const Icon(Icons.translate_rounded),
+                title: const Text('Copy Line + Translation'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  Clipboard.setData(ClipboardData(text: '$text\n$secText'));
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Dual lyric line copied!')),
+                  );
+                },
+              ),
+            ListTile(
+              leading: const Icon(Icons.first_page_rounded),
+              title: Text('Set Practice Loop A (${formatDuration(targetSec)})'),
+              onTap: () {
+                Navigator.pop(ctx);
+                if (!isViewingPlaying) {
+                  widget.player.playSong(song.id, startSec: targetSec);
+                }
+                widget.player.setLoopA(targetSec);
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('Loop A set to ${formatDuration(targetSec)}')),
+                );
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.last_page_rounded),
+              title: Text(
+                  'Set Practice Loop B (${formatDuration(((cue.endMs + song.syncOffsetMs) / 1000.0).clamp(0.0, 36000.0))})'),
+              onTap: () {
+                Navigator.pop(ctx);
+                final endSec = ((cue.endMs + song.syncOffsetMs) / 1000.0)
+                    .clamp(0.0, 36000.0);
+                widget.player.setLoopB(endSec);
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('Loop B set to ${formatDuration(endSec)}')),
+                );
+              },
+            ),
+          ],
+        ),
+      ),
     );
   }
 

@@ -9,9 +9,26 @@ const optOpen = document.getElementById('opt-open');
 const optSkipCc = document.getElementById('opt-skipcc');
 const serverInput = document.getElementById('server-url');
 const openBtn = document.getElementById('open-btn');
+const npBox = document.getElementById('now-playing');
+const npTitle = document.getElementById('np-title');
+const npPrev = document.getElementById('np-prev');
+const npPlay = document.getElementById('np-play');
+const npNext = document.getElementById('np-next');
 
 let currentTrack = null;
 let serverOnline = false;
+
+async function refreshNowPlaying(urlOverride) {
+  const res = await chrome.runtime.sendMessage({ type: 'GET_REMOTE_STATE', serverUrl: urlOverride });
+  const st = res?.state;
+  if (res?.ok && st && st.title) {
+    npBox.hidden = false;
+    npTitle.textContent = st.artist ? `${st.title} · ${st.artist}` : st.title;
+    npPlay.textContent = st.isPlaying ? '⏸' : '▶';
+  } else {
+    npBox.hidden = true;
+  }
+}
 
 function showFeedback(text, ok) {
   feedback.hidden = false;
@@ -42,11 +59,13 @@ async function refreshHealth(urlOverride) {
   const res = await chrome.runtime.sendMessage({ type: 'CHECK_SERVER', serverUrl: urlOverride });
   serverOnline = Boolean(res?.ok);
   if (serverOnline) {
-    statusPill.textContent = `PC Online · v${res.version || '2.1'}`;
+    statusPill.textContent = `PC Online · v${res.version || '2.6'}`;
     statusPill.className = 'pill online';
+    refreshNowPlaying(urlOverride);
   } else {
     statusPill.textContent = 'PC Offline';
     statusPill.className = 'pill offline';
+    npBox.hidden = true;
   }
   sendBtn.disabled = !currentTrack || !serverOnline;
 }
@@ -108,6 +127,14 @@ serverInput.addEventListener('input', () => {
 openBtn.addEventListener('click', () => {
   chrome.runtime.sendMessage({ type: 'OPEN_LYRICSTAGE' });
 });
+
+async function sendRemote(command) {
+  await chrome.runtime.sendMessage({ type: 'SEND_REMOTE_CMD', command, serverUrl: serverInput.value.trim() });
+  setTimeout(() => refreshNowPlaying(serverInput.value.trim()), 260);
+}
+npPrev?.addEventListener('click', () => sendRemote('prev'));
+npPlay?.addEventListener('click', () => sendRemote('togglePlay'));
+npNext?.addEventListener('click', () => sendRemote('next'));
 
 sendBtn.addEventListener('click', async () => {
   if (!currentTrack) return;

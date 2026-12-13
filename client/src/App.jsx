@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AudioLines,
+  BarChart3,
   BookOpen,
   Captions,
   ChevronDown,
@@ -42,6 +43,7 @@ import PosterModal from './components/PosterModal.jsx';
 import RecordStudioModal from './components/RecordStudioModal.jsx';
 import VideoExportModal from './components/VideoExportModal.jsx';
 import TvCastModal from './components/TvCastModal.jsx';
+import StatsModal from './components/StatsModal.jsx';
 import CommandPalette from './components/CommandPalette.jsx';
 import LoginGate from './components/LoginGate.jsx';
 
@@ -124,9 +126,11 @@ export default function App() {
   const [queueOpen, setQueueOpen] = useState(false);
   const [insightsOpen, setInsightsOpen] = useState(false);
   const [posterOpen, setPosterOpen] = useState(false);
+  const [posterInitialCueIds, setPosterInitialCueIds] = useState(null);
   const [recordOpen, setRecordOpen] = useState(false);
   const [videoExportOpen, setVideoExportOpen] = useState(false);
   const [tvCastOpen, setTvCastOpen] = useState(false);
+  const [statsOpen, setStatsOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [loginOpen, setLoginOpen] = useState(false);
   const [authStatus, setAuthStatus] = useState(null);
@@ -157,14 +161,42 @@ export default function App() {
   const [shuffle, setShuffle] = useState(false);
   const [repeatMode, setRepeatMode] = useState('off'); // 'off' | 'all' | 'one'
 
-  // Audio Studio DSP & A-B Loop
+  // Audio Studio DSP & A-B Loop (persisted across restarts)
+  const savedDsp = useMemo(() => {
+    try {
+      const raw = localStorage.getItem('lyricstage_dsp_v1');
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  }, []);
   const [vocalRemoval, setVocalRemoval] = useState(0);
-  const [eqGains, setEqGains] = useState([0, 0, 0, 0, 0]);
-  const [eqPreset, setEqPreset] = useState('flat');
-  const [reverbMix, setReverbMix] = useState(0);
+  const [eqGains, setEqGains] = useState(() =>
+    Array.isArray(savedDsp.eqGains) && savedDsp.eqGains.length === 5
+      ? savedDsp.eqGains
+      : [0, 0, 0, 0, 0]
+  );
+  const [eqPreset, setEqPreset] = useState(() => savedDsp.eqPreset || 'flat');
+  const [reverbMix, setReverbMix] = useState(() => Number(savedDsp.reverbMix) || 0);
+  const [stereoWidth, setStereoWidth] = useState(() =>
+    Number.isFinite(Number(savedDsp.stereoWidth)) ? Number(savedDsp.stereoWidth) : 1.0
+  );
+  const [loudnessNorm, setLoudnessNorm] = useState(() => Boolean(savedDsp.loudnessNorm));
+  const [crossfadeSec, setCrossfadeSec] = useState(() => Number(savedDsp.crossfadeSec) || 0);
   const [pitchSemitones, setPitchSemitones] = useState(0);
   const [loopA, setLoopA] = useState(null);
   const [loopB, setLoopB] = useState(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        'lyricstage_dsp_v1',
+        JSON.stringify({ eqGains, eqPreset, reverbMix, stereoWidth, loudnessNorm, crossfadeSec })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [eqGains, eqPreset, reverbMix, stereoWidth, loudnessNorm, crossfadeSec]);
 
   // Optional AI Stems (Demucs) & Video Export Progress
   const [stemsStatus, setStemsStatus] = useState(null);
@@ -779,6 +811,14 @@ export default function App() {
     reactiveRef.current.setReverbMix(reverbMix);
   }, [reverbMix]);
 
+  useEffect(() => {
+    reactiveRef.current.setStereoWidth(stereoWidth);
+  }, [stereoWidth]);
+
+  useEffect(() => {
+    reactiveRef.current.setLoudnessNorm(loudnessNorm);
+  }, [loudnessNorm]);
+
   // Playback source flags (YouTube uses downloaded audio-only + cover photo through <audio> & DSP!)
   const isPlayingYouTube = false;
   const hasPlayingHtmlAudio = Boolean(deckSong?.audioUrl);
@@ -842,7 +882,30 @@ export default function App() {
         tSec = audioRef.current.currentTime || 0;
         if (isPlaying && loopA !== null && loopB !== null && loopB > loopA + 0.3 && tSec >= loopB) {
           audioRef.current.currentTime = loopA;
+          if (guideVocalsRef.current && hasGuideVocalsActive) {
+            try {
+              guideVocalsRef.current.currentTime = loopA;
+            } catch {
+              // ignore
+            }
+          }
           tSec = loopA;
+        }
+        // Smooth track-end fade-out & fade-in when Crossfade is enabled
+        if (isPlaying && crossfadeSec > 0 && loopB === null) {
+          const dur = audioRef.current.duration || durationSec || 0;
+          if (dur > crossfadeSec * 2 + 2) {
+            const rem = dur - tSec;
+            if (rem <= crossfadeSec && rem >= 0) {
+              reactiveRef.current.setFadeGain(Math.max(0.04, rem / crossfadeSec));
+            } else if (tSec < Math.min(1.6, crossfadeSec * 0.5)) {
+              reactiveRef.current.setFadeGain(Math.min(1, Math.max(0.08, tSec / Math.min(1.6, crossfadeSec * 0.5))));
+            } else if (reactiveRef.current.fadeLevel < 0.99) {
+              reactiveRef.current.setFadeGain(1, 0.12);
+            }
+          }
+        } else if (reactiveRef.current.fadeLevel < 0.99) {
+          reactiveRef.current.setFadeGain(1, 0.12);
         }
         if (isPlaying) setCurrentSec(tSec);
       } else if (isPlayingYouTube && isPlaying && ytRef.current) {
@@ -970,12 +1033,23 @@ export default function App() {
     const pEl = win.document.getElementById('pip-primary');
     const sEl = win.document.getElementById('pip-secondary');
     const mEl = win.document.getElementById('pip-meta');
+    const fillEl = win.document.getElementById('pip-progress-fill');
+    const playBtn = win.document.getElementById('pip-play');
     if (!pEl) return;
 
     const pal = effectiveMood?.palette || FALLBACK_MOOD.palette;
     win.document.body.style.background = `radial-gradient(circle at 20% 20%, ${pal.bgOrb1}33, transparent 60%), ${pal.bgDeep}`;
     pEl.style.color = pal.lit;
     pEl.style.textShadow = `0 0 18px ${pal.glow}`;
+    if (fillEl) {
+      const safeDur = Math.max(0.1, durationSec || deckSong?.durationSec || 0);
+      const pct = Math.min(100, Math.max(0, (currentSec / safeDur) * 100));
+      fillEl.style.width = `${pct.toFixed(2)}%`;
+      fillEl.style.background = pal.accent;
+    }
+    if (playBtn) {
+      playBtn.textContent = isPlaying ? '⏸' : '▶';
+    }
 
     if (mEl) {
       mEl.textContent = deckSong
@@ -998,7 +1072,7 @@ export default function App() {
       pEl.textContent = '♪';
       if (sEl) sEl.textContent = '';
     }
-  }, [deckSong, deckActiveCue, deckNextIdx, primaryTrack, secondaryTrack, effectiveMood]);
+  }, [deckSong, deckActiveCue, deckNextIdx, primaryTrack, secondaryTrack, effectiveMood, currentSec, durationSec, isPlaying]);
 
   const triggerSilentHint = useCallback(() => {
     showToast('Lyric timer only (no audio file attached) — attach or drop an MP3/WAV to hear sound.', 'info', 4500);
@@ -1093,18 +1167,35 @@ export default function App() {
     [currentSec, seekToSec]
   );
 
-  const deckSongListIdx = songs.findIndex((s) => s.id === deckSong?.id);
+  // Playlist-aware playback sequence: when a playlist is active, Next/Prev stay inside that playlist!
+  const playbackList = useMemo(() => {
+    if (activePlaylistId) {
+      const pl = playlists.find((p) => p.id === activePlaylistId);
+      if (pl?.songIds?.length) {
+        const byId = new Map(songs.map((s) => [s.id, s]));
+        const resolved = pl.songIds.map((id) => byId.get(id)).filter(Boolean);
+        if (resolved.length > 0) return resolved;
+      }
+    }
+    return songs;
+  }, [activePlaylistId, playlists, songs]);
+
+  const deckSongListIdx = playbackList.findIndex((s) => s.id === deckSong?.id);
   const handlePrevSong = useCallback(() => {
     if (currentSec > 4) {
       seekToSec(0);
       return;
     }
     if (deckSongListIdx > 0) {
-      const prevId = songs[deckSongListIdx - 1].id;
+      const prevId = playbackList[deckSongListIdx - 1].id;
+      if (isPlaying) playSongById(prevId);
+      else selectSongById(prevId);
+    } else if (repeatMode === 'all' && playbackList.length > 1) {
+      const prevId = playbackList[playbackList.length - 1].id;
       if (isPlaying) playSongById(prevId);
       else selectSongById(prevId);
     }
-  }, [deckSongListIdx, songs, isPlaying, playSongById, selectSongById, currentSec, seekToSec]);
+  }, [deckSongListIdx, playbackList, repeatMode, isPlaying, playSongById, selectSongById, currentSec, seekToSec]);
 
   const handleNextSong = useCallback(
     async (autoPlay = false) => {
@@ -1112,13 +1203,15 @@ export default function App() {
       if (queueIds.length > 0) {
         nextId = queueIds[0];
         setQueueIds((prev) => prev.slice(1));
-      } else if (shuffle && songs.length > 1) {
-        const pool = songs.filter((s) => s.id !== deckSong?.id);
+      } else if (shuffle && playbackList.length > 1) {
+        const pool = playbackList.filter((s) => s.id !== deckSong?.id);
         nextId = pool[Math.floor(Math.random() * pool.length)]?.id || null;
-      } else if (deckSongListIdx >= 0 && deckSongListIdx < songs.length - 1) {
-        nextId = songs[deckSongListIdx + 1].id;
-      } else if (repeatMode === 'all' && songs.length > 0) {
-        nextId = songs[0].id;
+      } else if (deckSongListIdx >= 0 && deckSongListIdx < playbackList.length - 1) {
+        nextId = playbackList[deckSongListIdx + 1].id;
+      } else if (repeatMode === 'all' && playbackList.length > 0) {
+        nextId = playbackList[0].id;
+      } else if (deckSongListIdx < 0 && playbackList.length > 0) {
+        nextId = playbackList[0].id;
       }
       if (!nextId) return;
       if (autoPlay || isPlaying) {
@@ -1127,8 +1220,54 @@ export default function App() {
         await selectSongById(nextId);
       }
     },
-    [queueIds, shuffle, songs, deckSong?.id, deckSongListIdx, repeatMode, isPlaying, playSongById, selectSongById]
+    [queueIds, shuffle, playbackList, deckSong?.id, deckSongListIdx, repeatMode, isPlaying, playSongById, selectSongById]
   );
+
+  // OS Hardware Media Keys & Windows 11 Media Flyout integration (navigator.mediaSession)
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    try {
+      if (deckSong) {
+        const artwork = deckSong.coverUrl
+          ? [{ src: new URL(deckSong.coverUrl, window.location.origin).href, sizes: '512x512', type: 'image/jpeg' }]
+          : [];
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: deckSong.title || 'LyricStage',
+          artist: deckSong.artist || 'LyricStage Studio',
+          album: effectiveMood?.label || 'LyricStage',
+          artwork,
+        });
+      }
+      navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
+    } catch {
+      // ignore unsupported MediaMetadata errors
+    }
+  }, [deckSong?.id, deckSong?.title, deckSong?.artist, deckSong?.coverUrl, effectiveMood?.label, isPlaying]);
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    const setHandler = (action, fn) => {
+      try {
+        ms.setActionHandler(action, fn);
+      } catch {
+        // ignore unsupported action
+      }
+    };
+    setHandler('play', () => {
+      if (!isPlayingRef.current) togglePlay();
+    });
+    setHandler('pause', () => {
+      if (isPlayingRef.current) togglePlay();
+    });
+    setHandler('previoustrack', () => handlePrevSong());
+    setHandler('nexttrack', () => handleNextSong(true));
+    setHandler('seekbackward', (d) => skipSec(-(d?.seekOffset || 10)));
+    setHandler('seekforward', (d) => skipSec(d?.seekOffset || 10));
+    setHandler('seekto', (d) => {
+      if (Number.isFinite(d?.seekTime)) seekToSec(d.seekTime);
+    });
+  }, [togglePlay, handlePrevSong, handleNextSong, skipSec, seekToSec]);
 
   const handleSetSleepTimer = useCallback(
     (choice) => {
@@ -1467,10 +1606,21 @@ export default function App() {
         return next;
       });
     } else if (actionId === 'phonetic') ensureTrack('phonetic');
+    else if (actionId === 'fetchlyrics' && activeSong) fetchLocalLyrics(activeSong);
     else if (actionId === 'insights') setInsightsOpen(true);
     else if (actionId === 'poster') setPosterOpen(true);
+    else if (actionId === 'record') {
+      if (audioRef.current && !audioRef.current.paused) audioRef.current.pause();
+      setRecordOpen(true);
+    } else if (actionId === 'video') setVideoExportOpen(true);
+    else if (actionId === 'tv') setTvCastOpen(true);
+    else if (actionId === 'stats') setStatsOpen(true);
+    else if (actionId === 'mini') openMiniLyrics();
     else if (actionId === 'queue') setQueueOpen(true);
     else if (actionId === 'tapsync') startTapSync();
+    else if (actionId === 'focus') setFocusMode((f) => !f);
+    else if (actionId === 'fullscreen') toggleFullscreen();
+    else if (actionId === 'settings') setSettingsOpen(true);
   };
 
   const cycleRepeat = useCallback(() => {
@@ -1967,9 +2117,9 @@ export default function App() {
     try {
       let win;
       if ('documentPictureInPicture' in window) {
-        win = await window.documentPictureInPicture.requestWindow({ width: 640, height: 158 });
+        win = await window.documentPictureInPicture.requestWindow({ width: 640, height: 192 });
       } else {
-        win = window.open('', 'LyricStageMini', 'width=640,height=168,menubar=no,toolbar=no,location=no,status=no');
+        win = window.open('', 'LyricStageMini', 'width=640,height=200,menubar=no,toolbar=no,location=no,status=no');
       }
       if (!win) {
         showToast('Popup blocked — allow popups for Mini Lyrics.', 'error');
@@ -1981,18 +2131,40 @@ export default function App() {
           * { box-sizing: border-box; margin: 0; padding: 0; }
           body {
             height: 100vh; display: flex; flex-direction: column; justify-content: center;
-            align-items: center; text-align: center; padding: 14px 24px;
+            align-items: center; text-align: center; padding: 14px 24px 36px;
             font-family: "Plus Jakarta Sans", "Cairo", "Segoe UI", sans-serif;
-            background: #120814; color: #fff; overflow: hidden; user-select: none;
+            background: #120814; color: #fff; overflow: hidden; user-select: none; position: relative;
           }
-          #pip-meta { font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; opacity: 0.56; margin-bottom: 8px; }
-          #pip-primary { font-size: clamp(20px, 4.2vw, 30px); font-weight: 800; line-height: 1.28; transition: color .15s; }
-          #pip-secondary { font-size: clamp(13px, 2.4vw, 17px); opacity: 0.78; margin-top: 6px; line-height: 1.3; }
+          #pip-progress { position: fixed; top: 0; left: 0; right: 0; height: 3px; background: rgba(255,255,255,0.12); }
+          #pip-progress-fill { height: 100%; width: 0%; background: #ff8cc6; transition: width .12s linear; }
+          #pip-meta { font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; opacity: 0.62; margin-bottom: 6px; max-width: 92%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+          #pip-primary { font-size: clamp(19px, 4vw, 28px); font-weight: 800; line-height: 1.26; transition: color .15s; }
+          #pip-secondary { font-size: clamp(12.5px, 2.2vw, 16px); opacity: 0.78; margin-top: 5px; line-height: 1.28; }
+          #pip-controls {
+            position: fixed; bottom: 7px; left: 50%; transform: translateX(-50%);
+            display: flex; gap: 8px; align-items: center; opacity: 0.45; transition: opacity .18s;
+          }
+          body:hover #pip-controls { opacity: 1; }
+          #pip-controls button {
+            border: 1px solid rgba(255,255,255,0.16); background: rgba(255,255,255,0.08);
+            color: #fff; border-radius: 999px; width: 28px; height: 26px; cursor: pointer;
+            font-size: 12px; display: inline-flex; align-items: center; justify-content: center;
+          }
+          #pip-controls button:hover { background: rgba(255,255,255,0.22); }
         </style>
+        <div id="pip-progress"><div id="pip-progress-fill"></div></div>
         <div id="pip-meta">LyricStage</div>
         <div id="pip-primary">♪</div>
         <div id="pip-secondary"></div>
+        <div id="pip-controls">
+          <button id="pip-prev" title="Previous">⏮</button>
+          <button id="pip-play" title="Play / Pause">${isPlaying ? '⏸' : '▶'}</button>
+          <button id="pip-next" title="Next">⏭</button>
+        </div>
       `;
+      win.document.getElementById('pip-prev')?.addEventListener('click', () => remoteCmdRef.current.prev?.());
+      win.document.getElementById('pip-play')?.addEventListener('click', () => remoteCmdRef.current.togglePlay?.());
+      win.document.getElementById('pip-next')?.addEventListener('click', () => remoteCmdRef.current.next?.(true));
       pipWindowRef.current = win;
     } catch (err) {
       showToast(err.message || 'Mini Lyrics not supported in this browser.', 'error');
@@ -2011,13 +2183,30 @@ export default function App() {
       if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) {
         return;
       }
-      if (addOpen || settingsOpen || editOpen || insightsOpen || posterOpen || paletteOpen) {
+      if (
+        addOpen ||
+        settingsOpen ||
+        editOpen ||
+        insightsOpen ||
+        posterOpen ||
+        recordOpen ||
+        videoExportOpen ||
+        tvCastOpen ||
+        statsOpen ||
+        loginOpen ||
+        paletteOpen
+      ) {
         if (e.key === 'Escape') {
           setAddOpen(false);
           setSettingsOpen(false);
           setEditOpen(false);
           setInsightsOpen(false);
           setPosterOpen(false);
+          setRecordOpen(false);
+          setVideoExportOpen(false);
+          setTvCastOpen(false);
+          setStatsOpen(false);
+          setLoginOpen(false);
           setPaletteOpen(false);
         }
         return;
@@ -2099,6 +2288,11 @@ export default function App() {
     editOpen,
     insightsOpen,
     posterOpen,
+    recordOpen,
+    videoExportOpen,
+    tvCastOpen,
+    statsOpen,
+    loginOpen,
     paletteOpen,
     tapSync.active,
     hasPlayingHtmlAudio,
@@ -2173,11 +2367,15 @@ export default function App() {
     recordOpen ||
     videoExportOpen ||
     tvCastOpen ||
+    statsOpen ||
     paletteOpen;
   const studioActive =
     stemMode !== 'original' ||
     vocalRemoval > 0.02 ||
     reverbMix > 0.02 ||
+    loudnessNorm ||
+    Math.abs(stereoWidth - 1.0) > 0.04 ||
+    crossfadeSec > 0 ||
     pitchSemitones !== 0 ||
     eqGains.some((g) => Math.abs(g) > 0.2) ||
     (loopA !== null && loopB !== null);
@@ -2194,16 +2392,46 @@ export default function App() {
       onDragLeave={(e) => {
         if (e.currentTarget === e.target) setDragOver(false);
       }}
-      onDrop={(e) => {
+      onDrop={async (e) => {
         e.preventDefault();
         setDragOver(false);
-        const f = e.dataTransfer?.files?.[0];
-        if (!f) return;
+        const allFiles = Array.from(e.dataTransfer?.files || []);
+        if (!allFiles.length) return;
+        const audioFiles = allFiles.filter(
+          (f) => f.type.startsWith('audio/') || /\.(mp3|m4a|wav|ogg|flac|webm)$/i.test(f.name)
+        );
+        // Multi-file album drop: import every dropped audio file with auto ID3 + LRCLIB synced lyrics!
+        if (audioFiles.length > 1) {
+          let imported = 0;
+          let lastSong = null;
+          for (let i = 0; i < audioFiles.length; i++) {
+            const af = audioFiles[i];
+            showToast(`Importing ${i + 1}/${audioFiles.length}: ${af.name}…`, 'info', 0);
+            try {
+              const titleGuess = af.name.replace(/\.[^.]+$/, '').replace(/[_]+/g, ' ').trim();
+              const res = await api.importPaste({ rawLyrics: '', title: titleGuess, audioFile: af });
+              if (res?.song) {
+                lastSong = res.song;
+                imported++;
+              }
+            } catch {
+              // continue remaining tracks
+            }
+          }
+          await refreshLibrary();
+          if (lastSong) {
+            setActiveSong(lastSong);
+            if (!isPlayingRef.current) setPlayingSong(lastSong);
+          }
+          showToast(`Imported ${imported}/${audioFiles.length} audio tracks!`, imported > 0 ? 'good' : 'error', 4200);
+          return;
+        }
+        const f = allFiles[0];
         if (/\.(lrc|srt|vtt)$/i.test(f.name) && activeSong) {
           handleImportSubtitles(f);
           return;
         }
-        if (f.type.startsWith('audio/') || /\.(mp3|m4a|wav|ogg|flac|webm)$/i.test(f.name)) {
+        if (audioFiles.length === 1) {
           if (activeSong && !hasViewedHtmlAudio && !isViewedYouTube && !addOpen) {
             quickAttachAudio(f);
           } else {
@@ -2593,6 +2821,15 @@ export default function App() {
           <button
             type="button"
             className="icon-btn"
+            onClick={() => setStatsOpen(true)}
+            title="Listening Stats, Wrapped & Library Health"
+          >
+            <BarChart3 size={16} />
+          </button>
+
+          <button
+            type="button"
+            className="icon-btn"
             onClick={() => setTvCastOpen(true)}
             title="Party / TV Cast Mode (Full-Screen LAN Lyric Stage)"
           >
@@ -2723,6 +2960,43 @@ export default function App() {
                 setSettings((prev) => (prev ? { ...prev, fontScale: sc } : prev));
                 api.saveSettings({ fontScale: sc }).catch(() => {});
               }}
+              onLoopSection={(startSec, endSec, label) => {
+                if (!activeSong) return;
+                const offsetSec = (activeSong.syncOffsetMs || 0) / 1000;
+                const a = Math.max(0, startSec + offsetSec);
+                const b = Math.max(a + 1.0, endSec + offsetSec);
+                if (!isViewingPlaying) {
+                  playSongById(activeSong.id, { startSec: a, resetTrack: false });
+                } else {
+                  seekToSec(a);
+                  if (!isPlaying) togglePlay();
+                }
+                setLoopA(a);
+                setLoopB(b);
+                showToast(`Looping ${label || 'section'}!`, 'good', 2400);
+              }}
+              onTogglePinCue={async (cueId) => {
+                if (!activeSong) return;
+                const cur = Array.isArray(activeSong.pinnedCueIds) ? activeSong.pinnedCueIds : [];
+                const next = cur.includes(cueId) ? cur.filter((x) => x !== cueId) : [...cur, cueId];
+                applyUpdatedSong({ ...activeSong, pinnedCueIds: next });
+                try {
+                  const { song: saved } = await api.updateSong(activeSong.id, { pinnedCueIds: next });
+                  applyUpdatedSong(saved);
+                } catch {
+                  // keep optimistic state
+                }
+              }}
+              onCopyLyric={(text) => {
+                navigator.clipboard?.writeText(text).then(
+                  () => showToast('Lyric line copied!', 'good', 1600),
+                  () => showToast('Could not copy lyric line.', 'error', 2000)
+                );
+              }}
+              onOpenPosterWithPinned={(ids) => {
+                setPosterInitialCueIds(ids.slice(0, 4));
+                setPosterOpen(true);
+              }}
             />
           ) : (
             <div className="welcome-hero">
@@ -2786,8 +3060,8 @@ export default function App() {
         secondaryTrack={secondaryTrack}
         busyAction={busyAction}
         tapSyncActive={tapSync.active}
-        canPrev={deckSongListIdx > 0 || currentSec > 4}
-        canNext={queueIds.length > 0 || repeatMode === 'all' || (shuffle && songs.length > 1) || (deckSongListIdx >= 0 && deckSongListIdx < songs.length - 1)}
+        canPrev={deckSongListIdx > 0 || currentSec > 4 || (repeatMode === 'all' && playbackList.length > 1)}
+        canNext={queueIds.length > 0 || repeatMode === 'all' || (shuffle && playbackList.length > 1) || (deckSongListIdx >= 0 && deckSongListIdx < playbackList.length - 1)}
         shuffle={shuffle}
         repeatMode={repeatMode}
         loopA={loopA}
@@ -2943,6 +3217,9 @@ export default function App() {
         eqGains={eqGains}
         eqPreset={eqPreset}
         reverbMix={reverbMix}
+        stereoWidth={stereoWidth}
+        loudnessNorm={loudnessNorm}
+        crossfadeSec={crossfadeSec}
         pitchSemitones={pitchSemitones}
         loopA={loopA}
         loopB={loopB}
@@ -2969,6 +3246,9 @@ export default function App() {
           }
         }}
         onReverbChange={setReverbMix}
+        onStereoWidthChange={setStereoWidth}
+        onLoudnessNormChange={setLoudnessNorm}
+        onCrossfadeChange={setCrossfadeSec}
         onPitchChange={setPitchSemitones}
         onSetLoopA={(sec) => {
           setLoopA(sec);
@@ -2988,6 +3268,9 @@ export default function App() {
           setEqPreset('flat');
           setEqGains([0, 0, 0, 0, 0]);
           setReverbMix(0);
+          setStereoWidth(1.0);
+          setLoudnessNorm(false);
+          setCrossfadeSec(0);
           setPitchSemitones(0);
           setLoopA(null);
           setLoopB(null);
@@ -3046,7 +3329,11 @@ export default function App() {
         activeIdx={isViewingPlaying ? deckActiveIdx : 0}
         primaryTrack={primaryTrack}
         secondaryTrack={secondaryTrack}
-        onClose={() => setPosterOpen(false)}
+        initialSelectedIds={posterInitialCueIds}
+        onClose={() => {
+          setPosterOpen(false);
+          setPosterInitialCueIds(null);
+        }}
       />
 
       <RecordStudioModal
@@ -3075,6 +3362,15 @@ export default function App() {
       <TvCastModal
         open={tvCastOpen}
         onClose={() => setTvCastOpen(false)}
+        onNotify={showToast}
+      />
+
+      <StatsModal
+        open={statsOpen}
+        onClose={() => setStatsOpen(false)}
+        onPlaySong={(id) => playSongById(id)}
+        onDeleteSong={handleDeleteSong}
+        onLibraryChanged={refreshLibrary}
         onNotify={showToast}
       />
 

@@ -35,8 +35,7 @@ class UpdaterService {
   /// It used to be hardcoded '2.3.0', which made the app nag "update to 2.4.1"
   /// while already running 2.4.1 (fixed 2026-12-08).
   static const String currentVersion = String.fromEnvironment(
-    'APP_VERSION',
-    defaultValue: '1.0.0',
+    'APP_VERSION', defaultValue: '1.1.0',
   );
   static const String githubRepo = 'DALI951/lyricstageusers';
 
