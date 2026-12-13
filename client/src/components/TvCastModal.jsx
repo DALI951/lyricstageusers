@@ -24,18 +24,24 @@ export default function TvCastModal({ open, onClose, onNotify = null }) {
     if (open) loadInfo();
   }, [open]);
 
-  if (!open) return null;
-
-  const primaryTvUrl = info?.tvLanUrls?.[0] || info?.tvLocalUrl || `${window.location.origin}/tv`;
-  const localTvUrl = info?.tvLocalUrl || `${window.location.origin}/tv`;
+  const primaryTvUrl =
+    info?.tvLanUrls?.[0] ||
+    info?.tvLocalUrl ||
+    (typeof window !== 'undefined' ? `${window.location.origin}/tv` : '');
+  const localTvUrl =
+    info?.tvLocalUrl ||
+    (typeof window !== 'undefined' ? `${window.location.origin}/tv` : '');
   const allLanTvUrls = info?.tvLanUrls || [];
   const qrSrc = useMemo(() => {
+    if (!open || !primaryTvUrl) return '';
     try {
-      return primaryTvUrl ? qrToSvgDataUri(primaryTvUrl) : '';
+      return qrToSvgDataUri(primaryTvUrl);
     } catch {
       return '';
     }
-  }, [primaryTvUrl]);
+  }, [open, primaryTvUrl]);
+
+  if (!open) return null;
 
   const copyUrl = async (url) => {
     try {

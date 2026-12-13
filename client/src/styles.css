@@ -183,16 +183,38 @@ kbd {
 .top-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
 }
 
 .top-left {
   min-width: 0;
+  flex-shrink: 1;
 }
 
 .top-center {
   flex-wrap: nowrap;
-  gap: 10px;
+  flex-shrink: 0;
+  gap: 8px;
+}
+
+.top-right {
+  flex-shrink: 0;
+  gap: 5px;
+}
+
+@media (max-width: 1380px) {
+  .top-left .mood-pill-btn {
+    display: none;
+  }
+}
+
+@media (max-width: 1220px) {
+  .brand-name {
+    display: none;
+  }
+  .top-right .add-song-btn span {
+    display: none;
+  }
 }
 
 .brand-mark {
@@ -536,6 +558,7 @@ kbd {
 
 .sidebar-filters {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   padding: 0 12px 8px;
 }
@@ -613,8 +636,10 @@ kbd {
 }
 
 .filter-pill {
-  flex: 1;
+  flex: 0 0 auto;
+  padding: 0 9px;
   height: 25px;
+  white-space: nowrap;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.08);
   background: rgba(255, 255, 255, 0.03);
@@ -1297,7 +1322,7 @@ kbd {
 .track-source-row {
   display: flex;
   align-items: center;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   gap: 5px;
   white-space: nowrap;
 }
