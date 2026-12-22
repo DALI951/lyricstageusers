@@ -7,6 +7,7 @@ import '../models/song.dart';
 import '../services/gemini_client.dart';
 import '../services/library_repo.dart';
 import '../services/library_sort.dart';
+import '../services/lyric_parser.dart';
 import '../services/lyrics_fetcher.dart';
 import '../services/media_importer.dart';
 import '../services/karaoke_schedule.dart';
@@ -51,6 +52,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   bool _cinemaMode = false;
   bool _lastWakeLockApplied = false;
   final ValueNotifier<String?> _incomingShare = ValueNotifier<String?>(null);
+  String? _lastHandledShareText;
+  DateTime _lastHandledShareAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   bool _busyTransform = false;
   bool _busyFetchLyrics = false;
@@ -84,6 +87,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       unawaited(_refreshUpdateStateOnResume());
+      unawaited(_checkInitialSharedText());
     }
   }
 
@@ -149,13 +153,28 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void _handleIncomingSharedText(String text) {
     final clean = text.trim();
     if (clean.isEmpty || !mounted) return;
+    final now = DateTime.now();
+    if (_lastHandledShareText == clean &&
+        now.difference(_lastHandledShareAt) < const Duration(milliseconds: 1500)) {
+      return;
+    }
+    _lastHandledShareText = clean;
+    _lastHandledShareAt = now;
+
+    // Close any pushed screen/modal sheet so the Add tab is immediately visible.
+    Navigator.of(context).popUntil((route) => route.isFirst);
     _incomingShare.value = clean;
     setState(() => _tab = 2);
     _syncWakeLock();
+
+    final link = detectSongLink(clean);
+    final label = link?.kind == 'youtube'
+        ? 'YouTube link received — ready to import!'
+        : link?.kind == 'suno'
+            ? 'Suno link received — ready to import!'
+            : 'Received shared link/text — ready to import!';
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text('Received shared link/text — ready to import!'),
-      ),
+      SnackBar(content: Text(label)),
     );
   }
 

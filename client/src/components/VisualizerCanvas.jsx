@@ -9,12 +9,13 @@ export const VISUALIZER_STYLES = [
   { id: 'prism', label: 'Prism Mirror' },
 ];
 
-export default function VisualizerCanvas({ mood, metricsRef, height = 48, className = '' }) {
+export default function VisualizerCanvas({ mood, metricsRef, height = 48, className = '', disabled = false }) {
   const canvasRef = useRef(null);
   const moodRef = useRef(mood);
   moodRef.current = mood;
 
   useEffect(() => {
+    if (disabled) return undefined;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -201,7 +202,9 @@ export default function VisualizerCanvas({ mood, metricsRef, height = 48, classN
 
     rafId = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(rafId);
-  }, [metricsRef, height]);
+  }, [metricsRef, height, disabled]);
+
+  if (disabled) return null;
 
   return (
     <canvas

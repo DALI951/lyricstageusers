@@ -108,6 +108,7 @@ export const DEFAULT_SETTINGS = {
   subtitleBackdrop: 'subtle', // 'none' | 'subtle' | 'solid'
   fontScale: 1.0,
   reducedMotion: false,
+  lowEndMode: false,
   useCoverPalette: true,
   // Music folder export & auto-discovery
   musicFolderDir: '', // empty -> OS ~/Music/LyricStage

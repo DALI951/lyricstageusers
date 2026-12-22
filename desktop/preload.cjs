@@ -5,4 +5,5 @@ contextBridge.exposeInMainWorld('lyricStageDesktop', {
   openExternal: (url) => ipcRenderer.invoke('desktop:open-external', url),
   getInfo: () => ipcRenderer.invoke('desktop:get-info'),
   openDataDir: () => ipcRenderer.invoke('desktop:open-data-dir'),
+  setLowEndMode: (enabled) => ipcRenderer.invoke('desktop:set-low-end-mode', Boolean(enabled)),
 });

@@ -77,7 +77,7 @@ class _AddSongSheetState extends State<AddSongSheet> {
     _autoTranslate = widget.sync.autoTranslateOnImport;
     _autoTranslateLang = widget.sync.autoTranslateLang;
     widget.incomingShare?.addListener(_consumeIncomingShare);
-    _consumeIncomingShare();
+    _consumeIncomingShare(fromInitState: true);
   }
 
   @override
@@ -90,27 +90,33 @@ class _AddSongSheetState extends State<AddSongSheet> {
     }
   }
 
-  void _consumeIncomingShare() {
+  void _applyIncomingShare(String raw) {
+    final link = detectSongLink(raw);
+    _error = null;
+    if (link != null && link.kind == 'suno') {
+      _tab = _tabSuno;
+      _sunoUrlCtrl.text = link.url;
+    } else if (link != null && link.kind == 'youtube') {
+      _tab = _tabYouTube;
+      _ytUrlCtrl.text = link.url;
+    } else {
+      _tab = _tabLyrics;
+      _lyricsCtrl.text = raw;
+    }
+  }
+
+  void _consumeIncomingShare({bool fromInitState = false}) {
     final notifier = widget.incomingShare;
     if (notifier == null) return;
     final raw = notifier.value?.trim() ?? '';
     if (raw.isEmpty) return;
     notifier.value = null;
-    final link = detectSongLink(raw);
+    if (fromInitState) {
+      _applyIncomingShare(raw);
+      return;
+    }
     if (!mounted) return;
-    setState(() {
-      _error = null;
-      if (link != null && link.kind == 'suno') {
-        _tab = _tabSuno;
-        _sunoUrlCtrl.text = link.url;
-      } else if (link != null && link.kind == 'youtube') {
-        _tab = _tabYouTube;
-        _ytUrlCtrl.text = link.url;
-      } else {
-        _tab = _tabLyrics;
-        _lyricsCtrl.text = raw;
-      }
-    });
+    setState(() => _applyIncomingShare(raw));
   }
 
   @override

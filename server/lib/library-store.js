@@ -457,20 +457,44 @@ const MEANINGFUL_CUE_RE = /[\p{L}\p{N}]/u;
  * enough to serve from cache without burning Gemini tokens again.
  * Tolerates Gemini skipping pure symbol / musical-note lines (e.g. "♪", "...").
  */
-export function isTrackCached(cues = [], trackMap = null) {
+const NON_LATIN_SCRIPT_CHECKS = {
+  ar: /[\u0600-\u06FF]/,
+  he: /[\u0590-\u05FF]/,
+  fa: /[\u0600-\u06FF]/,
+  ur: /[\u0600-\u06FF]/,
+  ru: /[\u0400-\u04FF]/,
+  ja: /[\u3040-\u30FF\u4E00-\u9FFF]/,
+  ko: /[\uAC00-\uD7AF\u1100-\u11FF]/,
+  hi: /[\u0900-\u097F]/,
+  zh: /[\u4E00-\u9FFF]/,
+};
+
+export function isTrackCached(cues = [], trackMap = null, trackKey = '') {
   if (!Array.isArray(cues) || cues.length === 0) return false;
   if (!trackMap || typeof trackMap !== 'object') return false;
   const meaningful = cues.filter((c) => MEANINGFUL_CUE_RE.test(String(c?.text || '').trim()));
   if (meaningful.length === 0) {
     return Object.values(trackMap).some((v) => typeof v === 'string' && v.trim().length > 0);
   }
+  const langBase = String(trackKey || '').startsWith('lang:')
+    ? String(trackKey).slice(5).toLowerCase().split(/[-_]/)[0]
+    : '';
+  const scriptRe = NON_LATIN_SCRIPT_CHECKS[langBase] || null;
   let filled = 0;
+  let scriptHits = 0;
   for (const c of meaningful) {
     const val = trackMap[c.id] ?? trackMap[String(c.id)];
-    if (typeof val === 'string' && val.trim().length > 0) filled++;
+    if (typeof val === 'string' && val.trim().length > 0) {
+      filled++;
+      if (scriptRe && scriptRe.test(val)) scriptHits++;
+    }
   }
   const threshold = Math.max(1, Math.ceil(meaningful.length * 0.7));
-  return filled >= threshold;
+  if (filled < threshold) return false;
+  if (scriptRe && meaningful.length >= 3 && scriptHits < Math.max(1, Math.ceil(filled * 0.25))) {
+    return false;
+  }
+  return true;
 }
 
 /**

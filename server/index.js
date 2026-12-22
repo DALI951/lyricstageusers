@@ -96,7 +96,7 @@ import {
 } from './lib/music-folder.js';
 import { parseSubtitleAuto } from './lib/subtitle-io.js';
 import { resolveLocalTrackLyrics } from './lib/local-lyrics.js';
-import { refineCuesWithAudioCadence } from './lib/vocal-cadence.js';
+import { isSparseOrNonVocalCaptions, refineCuesWithAudioCadence } from './lib/vocal-cadence.js';
 import {
   computeFileSha256,
   downloadFileResumable,
@@ -2017,9 +2017,9 @@ async function maybeAutoTranslateSong(songId, { overrideEnabled, overrideLang } 
     const chosenLang = overrideLang || settings.autoTranslateLang || 'en';
     const { trackKey, mode, targetLang } = resolveAutoTranslateSpec(chosenLang);
 
-    // Skip if already cached
+    // Skip if already validly cached (including target-script check)
     const existingTrack = song.tracks?.[trackKey];
-    if (existingTrack && Object.keys(existingTrack).length >= Math.max(1, Math.floor(song.cues.length * 0.7))) {
+    if (isTrackCached(song.cues, existingTrack, trackKey)) {
       return song;
     }
 
@@ -2028,12 +2028,20 @@ async function maybeAutoTranslateSong(songId, { overrideEnabled, overrideLang } 
       model: settings.model,
       cues: song.cues,
       mode,
-      targetLang,
+      targetLangCode: targetLang,
+      sourceLang: song.sourceLanguage,
+      title: song.title,
+      styleTags: song.styleTags,
     });
     if (!result?.map || Object.keys(result.map).length === 0) return song;
 
-    const nextTracks = { ...(song.tracks || {}), [trackKey]: result.map };
-    const updated = updateSong(song.id, { tracks: nextTracks });
+    const normalizedMap = normalizeTrackMapForCache(song.cues, result.map);
+    const nextTracks = { ...(song.tracks || {}), [trackKey]: normalizedMap };
+    const patch = { tracks: nextTracks };
+    if (result.detectedLanguage && (!song.sourceLanguage || song.sourceLanguage === 'auto')) {
+      patch.sourceLanguage = result.detectedLanguage;
+    }
+    const updated = updateSong(song.id, patch);
     broadcastSse('library_changed', {
       reason: 'auto_translated',
       songId: song.id,
@@ -2042,7 +2050,8 @@ async function maybeAutoTranslateSong(songId, { overrideEnabled, overrideLang } 
     });
     scheduleAutoCloudSync(notifyLibrarySynced);
     return updated || song;
-  } catch {
+  } catch (err) {
+    console.warn('[LyricStage] Auto-translate failed:', err?.message || err);
     return null;
   }
 }
@@ -2444,7 +2453,8 @@ app.post('/api/extension/send', upload.single('audio'), async (req, res) => {
       });
 
       const apiKey = resolveApiKey();
-      const needsAiFallback = Boolean(autoSync && !skipCaptions && cues.length === 0 && apiKey);
+      const captionsAreWeak = isSparseOrNonVocalCaptions(cues, info.durationSec);
+      const needsAiFallback = Boolean(autoSync && !skipCaptions && captionsAreWeak && apiKey);
 
       broadcastSse('import_progress', {
         source: 'extension',
@@ -2469,38 +2479,62 @@ app.post('/api/extension/send', upload.single('audio'), async (req, res) => {
         (async () => {
           try {
             const st = readSettings();
-            const tr = await transcribeYouTubeAudio({
-              apiKey,
-              model: st.model,
-              videoId: song.youtubeId,
-              videoTitle: song.title,
-              durationSec: song.durationSec,
-            });
-            const nextTracks = { ...(song.tracks || {}) };
-            if (Object.keys(tr.englishMap).length > 0) nextTracks.english = tr.englishMap;
-            if (Object.keys(tr.phoneticMap).length > 0) nextTracks.phonetic = tr.phoneticMap;
-            song = updateSong(song.id, {
-              cues: tr.cues,
-              rawLyrics: tr.cues.map((c) => c.text).join('\n'),
-              tracks: nextTracks,
-              sourceLanguage: tr.sourceLanguage,
-              timingSource: 'ai-youtube',
-              syncConfidence: 0.82,
-              syncModel: tr.modelUsed,
-            });
+            const localYtAudio = song.audioFile ? getMediaFilePath(song.id, song.audioFile) : null;
+            if (localYtAudio && fs.existsSync(localYtAudio)) {
+              const syncRes = await syncLyricsWithAudio({
+                apiKey,
+                model: st.model,
+                audioPath: localYtAudio,
+                mimeType: song.audioMime,
+                cues: [],
+                durationSec: song.durationSec,
+                title: song.title,
+                styleTags: song.styleTags,
+                sourceLanguage: song.sourceLanguage,
+              });
+              song = updateSong(song.id, {
+                cues: syncRes.cues,
+                rawLyrics: syncRes.cues.map((c) => c.text).join('\n'),
+                sourceLanguage: syncRes.sourceLanguage && syncRes.sourceLanguage !== 'auto' ? syncRes.sourceLanguage : song.sourceLanguage,
+                timingSource: syncRes.timingSource,
+                syncConfidence: syncRes.confidence,
+                syncModel: syncRes.modelUsed,
+              });
+            } else {
+              const tr = await transcribeYouTubeAudio({
+                apiKey,
+                model: st.model,
+                videoId: song.youtubeId,
+                videoTitle: song.title,
+                durationSec: song.durationSec,
+              });
+              const nextTracks = { ...(song.tracks || {}) };
+              if (Object.keys(tr.englishMap).length > 0) nextTracks.english = tr.englishMap;
+              if (Object.keys(tr.phoneticMap).length > 0) nextTracks.phonetic = tr.phoneticMap;
+              song = updateSong(song.id, {
+                cues: tr.cues,
+                rawLyrics: tr.cues.map((c) => c.text).join('\n'),
+                tracks: nextTracks,
+                sourceLanguage: tr.sourceLanguage,
+                timingSource: 'ai-youtube',
+                syncConfidence: 0.82,
+                syncModel: tr.modelUsed,
+              });
+            }
+            await maybeAutoTranslateSong(song.id).catch(() => null);
             broadcastSse('import_progress', {
               source: 'extension',
               kind: 'youtube',
               stage: 'ready',
-              message: `AI transcribed ${tr.cues.length} lines for “${song.title}”!`,
+              message: `AI transcribed ${song.cues?.length || 0} lines for “${song.title}”!`,
               songId: song.id,
               song,
               ts: Date.now(),
             });
             broadcastSse('library_changed', { reason: 'yt_ai_synced', songId: song.id, ts: Date.now() });
             scheduleAutoCloudSync(notifyLibrarySynced);
-          } catch {
-            // keep song without captions
+          } catch (err) {
+            console.warn('[LyricStage] YouTube background AI transcription failed:', err?.message || err);
           }
         })();
       }
@@ -3026,7 +3060,11 @@ app.post('/api/songs/:id/sync', async (req, res) => {
       if (!forceAi) {
         try {
           const info = await inspectYouTubeVideo(song.sourceUrl || song.youtubeId, captionLang);
-          if (info.cues && info.cues.length > 0) {
+          const ytCaptionsUsable =
+            info.cues &&
+            info.cues.length > 0 &&
+            (!apiKey || !isSparseOrNonVocalCaptions(info.cues, info.durationSec || song.durationSec));
+          if (ytCaptionsUsable) {
             const timingSource = info.hasKaraokeBeats
               ? 'yt-karaoke'
               : info.captionTier === 'asr'
@@ -3135,9 +3173,10 @@ app.post('/api/songs/:id/sync', async (req, res) => {
       });
     }
 
+    const cuesAreWeak = isSparseOrNonVocalCaptions(song.cues, song.durationSec);
+    const inputCues = cuesAreWeak ? [] : (song.cues || []);
     const hasTrustedLineGuides = Boolean(
-      Array.isArray(song.cues) &&
-        song.cues.length > 0 &&
+      inputCues.length > 0 &&
         song.timingSource &&
         song.timingSource !== 'bpm' &&
         song.timingSource !== 'none'
@@ -3147,10 +3186,11 @@ app.post('/api/songs/:id/sync', async (req, res) => {
       model,
       audioPath,
       mimeType: song.audioMime,
-      cues: song.cues || [],
+      cues: inputCues,
       durationSec: song.durationSec,
       title: song.title,
       styleTags: song.styleTags,
+      sourceLanguage: song.sourceLanguage,
       trustGuideWindows: hasTrustedLineGuides,
     });
 
@@ -3160,6 +3200,10 @@ app.post('/api/songs/:id/sync', async (req, res) => {
       syncConfidence: result.confidence,
       syncModel: result.modelUsed,
     };
+    if (cuesAreWeak && result.cues.length > 0) {
+      patch.rawLyrics = result.cues.map((c) => c.text).join('\n');
+      patch.tracks = {};
+    }
     if (result.sourceLanguage && result.sourceLanguage !== 'auto') {
       patch.sourceLanguage = result.sourceLanguage;
     }
@@ -3176,6 +3220,7 @@ app.post('/api/songs/:id/sync', async (req, res) => {
         confidence: result.confidence,
         matchedCount: result.matchedCount,
         totalCount: result.totalCount,
+        recoveredGapLines: result.recoveredGapLines || 0,
       },
     });
   } catch (err) {
@@ -3276,7 +3321,7 @@ app.post('/api/songs/:id/transform', async (req, res) => {
       mode === 'phonetic' ? 'phonetic' : mode === 'english' ? 'english' : `lang:${targetLangCode}`;
 
     const existingTrack = song.tracks?.[trackKey];
-    if (!force && isTrackCached(song.cues, existingTrack)) {
+    if (!force && isTrackCached(song.cues, existingTrack, trackKey)) {
       res.locals.skipAutoSync = true;
       return res.json({ song, trackKey, fromCache: true });
     }

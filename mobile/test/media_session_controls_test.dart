@@ -33,4 +33,54 @@ void main() {
     expect(LyricStageAudioHandler.controlsFor(true).length, 3);
     expect(LyricStageAudioHandler.controlsFor(false).length, 3);
   });
+
+  test('defaultSystemActions always advertises AOD/lockscreen transport actions',
+      () {
+    expect(
+      LyricStageAudioHandler.defaultSystemActions,
+      containsAll(<MediaAction>[
+        MediaAction.play,
+        MediaAction.pause,
+        MediaAction.playPause,
+        MediaAction.skipToNext,
+        MediaAction.skipToPrevious,
+        MediaAction.seek,
+      ]),
+    );
+  });
+
+  test('resolveProcessingState prevents active -> idle kill during track switch',
+      () {
+    expect(
+      LyricStageAudioHandler.resolveProcessingState(
+        previous: AudioProcessingState.ready,
+        next: AudioProcessingState.idle,
+      ),
+      AudioProcessingState.ready,
+    );
+    expect(
+      LyricStageAudioHandler.resolveProcessingState(
+        previous: AudioProcessingState.loading,
+        next: AudioProcessingState.idle,
+      ),
+      AudioProcessingState.ready,
+    );
+    // Explicit stop() is still allowed to transition to idle.
+    expect(
+      LyricStageAudioHandler.resolveProcessingState(
+        previous: AudioProcessingState.ready,
+        next: AudioProcessingState.idle,
+        allowIdle: true,
+      ),
+      AudioProcessingState.idle,
+    );
+    // Initial cold-start idle stays idle.
+    expect(
+      LyricStageAudioHandler.resolveProcessingState(
+        previous: AudioProcessingState.idle,
+        next: AudioProcessingState.idle,
+      ),
+      AudioProcessingState.idle,
+    );
+  });
 }

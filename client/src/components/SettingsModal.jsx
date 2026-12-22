@@ -34,6 +34,7 @@ export default function SettingsModal({ open, settings, updateInfo, onClose, onS
   const [fontScale, setFontScale] = useState(settings?.fontScale || 1.0);
   const [useCoverPalette, setUseCoverPalette] = useState(settings?.useCoverPalette !== false);
   const [reducedMotion, setReducedMotion] = useState(Boolean(settings?.reducedMotion));
+  const [lowEndMode, setLowEndMode] = useState(Boolean(settings?.lowEndMode));
 
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -81,6 +82,7 @@ export default function SettingsModal({ open, settings, updateInfo, onClose, onS
       setFontScale(settings.fontScale || 1.0);
       setUseCoverPalette(settings.useCoverPalette !== false);
       setReducedMotion(Boolean(settings.reducedMotion));
+      setLowEndMode(Boolean(settings.lowEndMode));
       setCloudRepo(settings.cloudSyncRepo || '');
       setCloudToken('');
       setMusicFolderDir(settings.musicFolderDir || '');
@@ -156,6 +158,7 @@ export default function SettingsModal({ open, settings, updateInfo, onClose, onS
         fontScale,
         useCoverPalette,
         reducedMotion,
+        lowEndMode,
         musicFolderDir: musicFolderDir.trim(),
         autoMirrorMusicFolder: autoMirrorMusic,
       };
@@ -837,6 +840,16 @@ export default function SettingsModal({ open, settings, updateInfo, onClose, onS
                 onChange={(e) => setReducedMotion(e.target.checked)}
               />
               <span>Reduced background motion (disable floating particles)</span>
+            </label>
+            <label className="checkbox-label">
+              <input
+                type="checkbox"
+                checked={lowEndMode}
+                onChange={(e) => setLowEndMode(e.target.checked)}
+              />
+              <span>
+                <strong>Low-End PC Mode (Ultra-Light)</strong> — compact layout, disables all canvases, blurs, animations, visualizer, &amp; background CPU work so it runs smoothly on low-spec laptops
+              </span>
             </label>
           </div>
 

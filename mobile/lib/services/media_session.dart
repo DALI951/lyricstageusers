@@ -28,6 +28,7 @@ class LyricStageAudioHandler extends BaseAudioHandler with SeekHandler {
 
   Future<void> Function()? onPlayRequested;
   Future<void> Function()? onPauseRequested;
+  Future<void> Function()? onTogglePlayRequested;
   Future<void> Function()? onNextRequested;
   Future<void> Function()? onPreviousRequested;
   Future<void> Function(double seconds)? onSeekRequested;
@@ -67,6 +68,37 @@ class LyricStageAudioHandler extends BaseAudioHandler with SeekHandler {
         MediaControl.skipToNext,
       ];
 
+  /// Actions always advertised on Android's `PlaybackStateCompat` so Samsung
+  /// AOD (Always-On Display), lock-screen cards, and Bluetooth headsets never
+  /// disable or ignore Play/Pause/Next/Previous taps.
+  static const Set<MediaAction> defaultSystemActions = {
+    MediaAction.play,
+    MediaAction.pause,
+    MediaAction.playPause,
+    MediaAction.skipToNext,
+    MediaAction.skipToPrevious,
+    MediaAction.seek,
+    MediaAction.seekForward,
+    MediaAction.seekBackward,
+  };
+
+  /// Prevents `ready -> idle` transitions during track switches: in
+  /// `audio_service`'s `AudioService.java`, pushing `AudioProcessingState.idle`
+  /// after an active state immediately calls `stop()` -> `deactivateMediaSession()`
+  /// + `stopSelf()`, which leaves Samsung AOD / lock-screen buttons dead.
+  static AudioProcessingState resolveProcessingState({
+    required AudioProcessingState previous,
+    required AudioProcessingState next,
+    bool allowIdle = false,
+  }) {
+    if (!allowIdle &&
+        next == AudioProcessingState.idle &&
+        previous != AudioProcessingState.idle) {
+      return AudioProcessingState.ready;
+    }
+    return next;
+  }
+
   /// Publishes the now-playing card (title, artist, cover).
   void nowPlaying(MediaItem item) => mediaItem.add(item);
 
@@ -77,19 +109,22 @@ class LyricStageAudioHandler extends BaseAudioHandler with SeekHandler {
     bool? playing,
     Duration? position,
     AudioProcessingState? processingState,
+    bool allowIdle = false,
   }) {
     final current = playbackState.valueOrNull;
-    final isPlaying = playing ?? current?.playing ?? player.playing;
+    final isPlaying = playing ?? player.playing;
+    final prevState = current?.processingState ?? AudioProcessingState.idle;
+    final nextState = resolveProcessingState(
+      previous: prevState,
+      next: processingState ?? _processingState(),
+      allowIdle: allowIdle,
+    );
     playbackState.add(
       (current ?? PlaybackState()).copyWith(
         controls: controlsFor(isPlaying),
         androidCompactActionIndices: const [0, 1, 2],
-        systemActions: const {
-          MediaAction.seek,
-          MediaAction.seekForward,
-          MediaAction.seekBackward,
-        },
-        processingState: processingState ?? _processingState(),
+        systemActions: defaultSystemActions,
+        processingState: nextState,
         playing: isPlaying,
         updatePosition: position ?? player.position,
         bufferedPosition: player.bufferedPosition,
@@ -123,6 +158,28 @@ class LyricStageAudioHandler extends BaseAudioHandler with SeekHandler {
       await callback();
     } else {
       await player.pause();
+    }
+  }
+
+  @override
+  Future<void> click([MediaButton button = MediaButton.media]) async {
+    switch (button) {
+      case MediaButton.media:
+        final toggle = onTogglePlayRequested;
+        if (toggle != null) {
+          await toggle();
+        } else if (playbackState.valueOrNull?.playing == true) {
+          await pause();
+        } else {
+          await play();
+        }
+        break;
+      case MediaButton.next:
+        await skipToNext();
+        break;
+      case MediaButton.previous:
+        await skipToPrevious();
+        break;
     }
   }
 

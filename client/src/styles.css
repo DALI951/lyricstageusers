@@ -4969,3 +4969,102 @@ kbd {
   background: linear-gradient(90deg, var(--accent), var(--accent-2, #a855f7));
   transition: width 0.2s linear;
 }
+
+/* ============================================================================
+ * Low-End PC Mode (Ultra-Light, toggleable — ZERO effect when OFF)
+ * Strips GPU-heavy backdrop-filter blurs, lyric blurs, box-shadow glows,
+ * keyframe animations, and tightens layout so the app stays compact & lag-free.
+ * ============================================================================ */
+.low-end-toggle-on {
+  color: #6ee7b7 !important;
+  border-color: rgba(110, 231, 183, 0.55) !important;
+  background: rgba(16, 185, 129, 0.16) !important;
+}
+
+body.low-end-mode *,
+body.low-end-mode *::before,
+body.low-end-mode *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0ms !important;
+  box-shadow: none !important;
+}
+
+body.low-end-mode .stage-bg-lite {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+}
+
+/* Crisp opaque surfaces replacing expensive glass blurs */
+body.low-end-mode .top-bar,
+body.low-end-mode .player-dock,
+body.low-end-mode .library-sidebar,
+body.low-end-mode .studio-drawer,
+body.low-end-mode .queue-panel,
+body.low-end-mode .modal-card,
+body.low-end-mode .popover-panel,
+body.low-end-mode .toast,
+body.low-end-mode .cmd-palette-card {
+  background: #14101a !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+}
+
+body.low-end-mode .modal-backdrop {
+  background: rgba(6, 4, 10, 0.82) !important;
+}
+
+/* Remove per-line lyric blur filters & glow drop-shadows */
+body.low-end-mode .lyric-row,
+body.low-end-mode .k-line,
+body.low-end-mode .k-word {
+  filter: none !important;
+  text-shadow: none !important;
+}
+
+/* Compact / small footprint when Low-End PC Mode is enabled */
+body.low-end-mode .top-bar {
+  height: 46px;
+  padding: 0 10px;
+}
+
+body.low-end-mode .library-sidebar {
+  width: 248px;
+}
+
+body.low-end-mode .player-dock {
+  min-height: 62px;
+  padding: 6px 12px;
+}
+
+body.low-end-mode .stage-shell.mode-stage {
+  gap: 16px;
+  padding: 12px 16px;
+}
+
+body.low-end-mode .stage-media-col {
+  width: 220px;
+  min-width: 200px;
+}
+
+body.low-end-mode .cover-art-wrap,
+body.low-end-mode .gen-cover {
+  max-width: 170px;
+  max-height: 170px;
+}
+
+body.low-end-mode .track-title {
+  font-size: 18px;
+}
+
+body.low-end-mode .lyric-row {
+  padding: 6px 10px;
+}
+
+body.low-end-mode .k-line-stage {
+  font-size: calc(clamp(17px, 1.8vw, 24px) * var(--font-scale, 1));
+}
+

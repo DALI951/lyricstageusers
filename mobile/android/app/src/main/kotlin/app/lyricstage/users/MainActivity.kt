@@ -17,6 +17,9 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.WindowManager
 import androidx.core.content.FileProvider
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.drawable.IconCompat
 import com.ryanheise.audioservice.AudioServiceActivity
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -28,13 +31,18 @@ import java.io.FileOutputStream
 import java.nio.ByteBuffer
 
 class MainActivity : AudioServiceActivity() {
+    companion object {
+        private const val SHARE_SHORTCUT_ID = "import_to_lyricstage"
+        private const val SHARE_CATEGORY = "app.lyricstage.users.category.SHARE_SONG_LINK"
+        @Volatile private var pendingSharedText: String? = null
+    }
+
     private val channelName = "app.lyricstage.users/media_store"
     private val pickAudioReqCode = 47851
     private val pickImageReqCode = 47852
     private var mediaChannel: MethodChannel? = null
     private var pendingPickResult: MethodChannel.Result? = null
     private var pendingImageResult: MethodChannel.Result? = null
-    private var pendingSharedText: String? = null
     @Volatile private var ytDlpInitialized = false
     @Volatile private var ytDlpAutoUpdatedSession = false
     private val ytDlpLock = Any()
@@ -46,7 +54,18 @@ class MainActivity : AudioServiceActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        extractSharedText(intent)?.let { pendingSharedText = it }
+        publishDirectShareShortcut()
+        extractSharedText(intent)?.let { shared ->
+            pendingSharedText = shared
+            reportDirectShareUsed()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (pendingSharedText != null) {
+            dispatchPendingSharedText()
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -54,24 +73,72 @@ class MainActivity : AudioServiceActivity() {
         setIntent(intent)
         val shared = extractSharedText(intent)
         if (!shared.isNullOrBlank()) {
-            val ch = mediaChannel
-            if (ch != null) {
-                runOnUiThread {
-                    ch.invokeMethod("onSharedText", shared)
-                }
-            } else {
-                pendingSharedText = shared
+            pendingSharedText = shared
+            reportDirectShareUsed()
+            dispatchPendingSharedText()
+        }
+    }
+
+    private fun publishDirectShareShortcut() {
+        try {
+            val shortcutIntent = Intent(this, MainActivity::class.java).apply {
+                action = Intent.ACTION_VIEW
+            }
+            val shortcut = ShortcutInfoCompat.Builder(this, SHARE_SHORTCUT_ID)
+                .setShortLabel("Import to LyricStage")
+                .setLongLabel("Import song to LyricStage")
+                .setIcon(IconCompat.createWithResource(this, R.mipmap.ic_launcher))
+                .setIntent(shortcutIntent)
+                .setLongLived(true)
+                .setCategories(setOf(SHARE_CATEGORY))
+                .setRank(0)
+                .build()
+            ShortcutManagerCompat.pushDynamicShortcut(this, shortcut)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun reportDirectShareUsed() {
+        try {
+            ShortcutManagerCompat.reportShortcutUsed(this, SHARE_SHORTCUT_ID)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun dispatchPendingSharedText() {
+        val shared = pendingSharedText ?: return
+        val ch = mediaChannel ?: return
+        runOnUiThread {
+            try {
+                ch.invokeMethod("onSharedText", shared, object : MethodChannel.Result {
+                    override fun success(result: Any?) {
+                        if (result == true && pendingSharedText == shared) {
+                            pendingSharedText = null
+                        }
+                    }
+
+                    override fun error(code: String, msg: String?, details: Any?) {}
+                    override fun notImplemented() {}
+                })
+            } catch (_: Exception) {
             }
         }
     }
 
     private fun extractSharedText(intent: Intent?): String? {
         if (intent == null) return null
-        if (intent.action == Intent.ACTION_SEND && intent.type?.startsWith("text/") == true) {
+        if (intent.action == Intent.ACTION_SEND &&
+            (intent.type == null || intent.type?.startsWith("text/") == true)
+        ) {
             val txt = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
             if (!txt.isNullOrEmpty()) return txt
             val subj = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim()
             if (!subj.isNullOrEmpty()) return subj
+            val clip = intent.clipData
+            if (clip != null && clip.itemCount > 0) {
+                val coerced = clip.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
+                if (!coerced.isNullOrEmpty()) return coerced
+            }
         }
         return null
     }
@@ -305,6 +372,9 @@ class MainActivity : AudioServiceActivity() {
                     else -> result.notImplemented()
                 }
             }
+        if (pendingSharedText != null) {
+            dispatchPendingSharedText()
+        }
     }
 
     /**

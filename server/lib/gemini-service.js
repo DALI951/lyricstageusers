@@ -1,5 +1,8 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { getLanguageInfo } from './config.js';
 import {
   alignCuesToTranscriptWords,
@@ -7,8 +10,15 @@ import {
   parseDurationOffsetMs,
   repairAndScoreWordTimings,
 } from './word-aligner.js';
-import { refineCuesWithAudioCadence } from './vocal-cadence.js';
+import {
+  detectMissedVocalGaps,
+  extractAudioVocalEnvelope,
+  refineCuesWithAudioCadence,
+} from './vocal-cadence.js';
 import { mergeAiMood } from './mood-engine.js';
+import { findFfmpegBinary } from './youtube-extractor.js';
+
+const execFileAsync = promisify(execFile);
 
 const V1_INTERACTIONS = 'https://generativelanguage.googleapis.com/v1/interactions';
 const V1BETA_INTERACTIONS = 'https://generativelanguage.googleapis.com/v1beta/interactions';
@@ -143,8 +153,203 @@ function extractWordAnnotations(interaction) {
 
 function stripJsonFences(text) {
   const s = String(text || '').trim();
-  const fenced = s.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  const fenced = s.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
   return fenced ? fenced[1].trim() : s;
+}
+
+/**
+ * Tolerant JSON parser for LLM responses:
+ * - Strips markdown code fences even when surrounded by conversational prose
+ * - Extracts the outermost `{...}` or `[...]` block if direct parse fails
+ * - Repairs trailing commas before `}` / `]`
+ */
+export function safeParseModelJson(rawText) {
+  const cleaned = stripJsonFences(rawText);
+  if (!cleaned) {
+    const err = new Error('Model returned an empty response.');
+    err.code = 'EMPTY_RESPONSE';
+    err.retryable = true;
+    throw err;
+  }
+
+  const tryParse = (candidate) => {
+    try {
+      return { ok: true, value: JSON.parse(candidate) };
+    } catch {
+      const noTrailingCommas = candidate.replace(/,\s*([}\]])/g, '$1');
+      try {
+        return { ok: true, value: JSON.parse(noTrailingCommas) };
+      } catch {
+        return { ok: false, value: null };
+      }
+    }
+  };
+
+  let res = tryParse(cleaned);
+  if (res.ok) return res.value;
+
+  const firstObj = cleaned.indexOf('{');
+  const lastObj = cleaned.lastIndexOf('}');
+  if (firstObj !== -1 && lastObj > firstObj) {
+    res = tryParse(cleaned.slice(firstObj, lastObj + 1));
+    if (res.ok) return res.value;
+  }
+
+  const firstArr = cleaned.indexOf('[');
+  const lastArr = cleaned.lastIndexOf(']');
+  if (firstArr !== -1 && lastArr > firstArr) {
+    res = tryParse(cleaned.slice(firstArr, lastArr + 1));
+    if (res.ok) return res.value;
+  }
+
+  const err = new Error('Model returned malformed JSON.');
+  err.code = 'JSON_PARSE_ERROR';
+  err.retryable = true;
+  throw err;
+}
+
+const NON_LATIN_TARGET_RE = {
+  ar: /[\u0600-\u06FF]/,
+  he: /[\u0590-\u05FF]/,
+  fa: /[\u0600-\u06FF]/,
+  ur: /[\u0600-\u06FF]/,
+  ru: /[\u0400-\u04FF]/,
+  ja: /[\u3040-\u30FF\u4E00-\u9FFF]/,
+  ko: /[\uAC00-\uD7AF\u1100-\u11FF]/,
+  hi: /[\u0900-\u097F]/,
+  zh: /[\u4E00-\u9FFF]/,
+};
+
+const BCP47_HINTS = {
+  en: 'en-US',
+  ar: 'ar-EG',
+  es: 'es-ES',
+  fr: 'fr-FR',
+  de: 'de-DE',
+  pt: 'pt-BR',
+  it: 'it-IT',
+  tr: 'tr-TR',
+  ru: 'ru-RU',
+  ja: 'ja-JP',
+  ko: 'ko-KR',
+  hi: 'hi-IN',
+  zh: 'cmn-Hans-CN',
+};
+
+function resolveBcp47Hint(lang) {
+  const clean = String(lang || '').trim();
+  if (!clean || clean === 'auto' || clean === 'und') return '';
+  if (/^[a-z]{2,3}-[A-Za-z0-9]{2,4}$/.test(clean)) return clean;
+  const base = clean.toLowerCase().split(/[-_]/)[0];
+  return BCP47_HINTS[base] || '';
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function extractAudioSlice(audioPath, startMs, endMs) {
+  const ffmpeg = findFfmpegBinary();
+  if (!ffmpeg || !audioPath || !fs.existsSync(audioPath)) return null;
+  const startSec = Math.max(0, startMs / 1000);
+  const durSec = Math.max(2, (endMs - startMs) / 1000);
+  const tmpPath = path.join(
+    os.tmpdir(),
+    `lyricstage_slice_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.mp3`
+  );
+  try {
+    await execFileAsync(
+      ffmpeg,
+      [
+        '-y',
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-ss',
+        startSec.toFixed(3),
+        '-i',
+        audioPath,
+        '-t',
+        durSec.toFixed(3),
+        '-vn',
+        '-ac',
+        '1',
+        '-ar',
+        '24000',
+        '-b:a',
+        '64k',
+        tmpPath,
+      ],
+      { maxBuffer: 4 * 1024 * 1024, timeout: 45000 }
+    );
+    if (fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 1024) {
+      return tmpPath;
+    }
+  } catch {
+    // ignore slice errors
+  }
+  try {
+    if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+  } catch {}
+  return null;
+}
+
+function normalizedWordOverlap(a, b) {
+  const wa = new Set(String(a || '').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, '').split(/\s+/).filter(Boolean));
+  const wb = new Set(String(b || '').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, '').split(/\s+/).filter(Boolean));
+  if (wa.size === 0 || wb.size === 0) return 0;
+  let hit = 0;
+  for (const w of wa) if (wb.has(w)) hit++;
+  return hit / Math.max(wa.size, wb.size);
+}
+
+/**
+ * Merges base cues with newly recovered cues (from missed vocal windows or overlapping chunks),
+ * deduplicating overlapping boundary lines, sorting chronologically, clamping overlaps, and re-indexing.
+ */
+export function mergeRecoveredCues(baseCues, recoveredCues, maxAudioMs = 600000) {
+  const combined = [...(baseCues || []), ...(recoveredCues || [])]
+    .filter((c) => c && typeof c.text === 'string' && c.text.trim())
+    .map((c) => ({
+      ...c,
+      startMs: Math.max(0, Math.min(maxAudioMs - 200, Math.round(Number(c.startMs) || 0))),
+      endMs: Math.max(
+        Math.round(Number(c.startMs) || 0) + 300,
+        Math.min(maxAudioMs, Math.round(Number(c.endMs) || Number(c.startMs) + 2000))
+      ),
+    }))
+    .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+
+  const deduped = [];
+  for (const cue of combined) {
+    const prev = deduped[deduped.length - 1];
+    if (prev) {
+      const sameText =
+        prev.text.toLowerCase() === cue.text.toLowerCase() ||
+        normalizedWordOverlap(prev.text, cue.text) >= 0.72;
+      if (sameText && Math.abs(cue.startMs - prev.startMs) < 2800) {
+        // Prefer the cue with richer word timing if one has words
+        if (!prev.words && cue.words) {
+          deduped[deduped.length - 1] = cue;
+        }
+        continue;
+      }
+      if (cue.startMs < prev.endMs && cue.startMs > prev.startMs + 220) {
+        prev.endMs = cue.startMs;
+        if (typeof prev.vocalEndMs === 'number') {
+          prev.vocalEndMs = Math.min(prev.vocalEndMs, prev.endMs);
+        }
+      }
+    }
+    deduped.push(cue);
+  }
+
+  return deduped.map((c, idx) => ({
+    ...c,
+    id: idx,
+    vocalStartMs: typeof c.vocalStartMs === 'number' ? Math.max(c.startMs, Math.min(c.endMs, c.vocalStartMs)) : c.startMs,
+    vocalEndMs: typeof c.vocalEndMs === 'number' ? Math.max(c.startMs + 200, Math.min(c.endMs, c.vocalEndMs)) : c.endMs,
+  }));
 }
 
 async function callInteractionWithFallback({
@@ -153,6 +358,7 @@ async function callInteractionWithFallback({
   models,
   buildBody,
   timeoutMs = 90000,
+  expectJson = false,
   fetchImpl = fetch,
 }) {
   const cleanKey = String(apiKey || '').trim();
@@ -163,38 +369,75 @@ async function callInteractionWithFallback({
   }
 
   let lastErr = null;
-  for (let i = 0; i < models.length; i++) {
-    const model = models[i];
-    const body = buildBody(model);
-    try {
-      const res = await fetchImpl(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': cleanKey,
-        },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+  let sawRateLimit = false;
 
-      const rawText = await res.text();
-      if (!res.ok) {
-        const classified = classifyApiError(res.status, rawText);
-        const err = new Error(classified.message);
-        err.code = classified.code;
-        err.retryable = classified.retryable;
+  const attemptSequence = async (modelList, allowBackoff = true) => {
+    for (let i = 0; i < modelList.length; i++) {
+      const model = modelList[i];
+      const body = buildBody(model);
+      try {
+        const res = await fetchImpl(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': cleanKey,
+          },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+
+        const rawText = await res.text();
+        if (!res.ok) {
+          const classified = classifyApiError(res.status, rawText);
+          if (classified.code === 'RATE_LIMIT') sawRateLimit = true;
+          const err = new Error(classified.message);
+          err.code = classified.code;
+          err.retryable = classified.retryable;
+          lastErr = err;
+          if (!classified.retryable) throw err;
+          if (i < modelList.length - 1 && allowBackoff && (classified.code === 'RATE_LIMIT' || classified.code === 'SERVER_BUSY')) {
+            await sleep(650 + Math.floor(Math.random() * 450));
+          }
+          continue;
+        }
+
+        const data = JSON.parse(rawText);
+        if (data?.status === 'failed' || data?.error) {
+          const msg = data?.error?.message || `Gemini returned failed status (${model}).`;
+          const err = new Error(msg);
+          err.code = 'MODEL_FAILED';
+          err.retryable = true;
+          lastErr = err;
+          continue;
+        }
+
+        const text = extractOutputText(data);
+        if (expectJson) {
+          const parsed = safeParseModelJson(text);
+          return { data, modelUsed: model, text, parsed };
+        }
+        return { data, modelUsed: model, text, parsed: null };
+      } catch (err) {
         lastErr = err;
-        if (!classified.retryable || i === models.length - 1) throw err;
-        continue;
+        if (err?.retryable === false) throw err;
+        if (i < modelList.length - 1 && allowBackoff) {
+          await sleep(400);
+        }
       }
-
-      const data = JSON.parse(rawText);
-      return { data, modelUsed: model, text: extractOutputText(data) };
-    } catch (err) {
-      lastErr = err;
-      if (err?.retryable === false || i === models.length - 1) throw err;
     }
+    return null;
+  };
+
+  const first = await attemptSequence(models, true);
+  if (first) return first;
+
+  // If rate-limited across models on sweep 1, cool down briefly and retry top 2 models once
+  if (sawRateLimit && models.length > 0) {
+    await sleep(2200);
+    const second = await attemptSequence(models.slice(0, 2), false);
+    if (second) return second;
   }
+
   throw lastErr || new Error('Gemini request failed.');
 }
 
@@ -335,6 +578,7 @@ export async function syncLyricsWithAudio({
   durationSec = 0,
   title = '',
   styleTags = '',
+  sourceLanguage = '',
   trustGuideWindows = false,
 }) {
   const cleanKey = String(apiKey || '').trim();
@@ -349,6 +593,142 @@ export async function syncLyricsWithAudio({
 
   const audioMime = normalizeAudioMime(audioPath, mimeType);
   const stat = fs.statSync(audioPath);
+
+  // Offline 20ms center-channel vocal prominence envelope (~150ms via FFmpeg, zero API cost):
+  // detects missed vocal regions ("big skips") & anchors unmatched word runs!
+  const vocalEnv = await extractAudioVocalEnvelope(audioPath).catch(() => null);
+  const effDurationSec =
+    durationSec > 0 ? durationSec : vocalEnv?.durationMs ? vocalEnv.durationMs / 1000 : 0;
+  const maxAudioMs = effDurationSec > 0 ? Math.round(effDurationSec * 1000) : 600000;
+  const multimodalModels = getFallbackChain(model, true);
+
+  const transcribeSegmentSchema = {
+    type: 'object',
+    properties: {
+      language: { type: 'string', description: 'ISO 639-1 language code of the main vocals (e.g. en, ja, ar, pt, es).' },
+      lines: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            start: { type: 'number', description: 'Start time in seconds relative to start of this audio clip (e.g. 4.3).' },
+            end: { type: 'number', description: 'End time in seconds relative to start of this audio clip (e.g. 7.8).' },
+            text: { type: 'string', description: 'Exact sung lyric line in original language.' },
+            section: { type: 'string', description: 'Optional section label like Verse, Chorus, Bridge.' },
+          },
+          required: ['start', 'end', 'text'],
+        },
+      },
+    },
+    required: ['lines'],
+  };
+
+  // Helper: transcribes a specific local audio slice [startMs, endMs] using inline base64 MP3
+  const transcribeAudioWindow = async (winStartMs, winEndMs, hintContext = '') => {
+    const slicePath = await extractAudioSlice(audioPath, winStartMs, winEndMs);
+    if (!slicePath) return { cues: [], language: '', modelUsed: '' };
+    try {
+      const sliceB64 = fs.readFileSync(slicePath).toString('base64');
+      const winDurSec = Math.max(1, (winEndMs - winStartMs) / 1000);
+      const { parsed, modelUsed } = await callInteractionWithFallback({
+        apiKey: cleanKey,
+        endpoint: V1BETA_INTERACTIONS,
+        models: multimodalModels,
+        timeoutMs: 95000,
+        expectJson: true,
+        buildBody: (activeModel) => {
+          const body = {
+            model: activeModel,
+            system_instruction:
+              'You are a precision karaoke lyric transcriber. Listen carefully to EVERY second of this audio clip from 0.0s to the very end and transcribe EVERY sung/rapped vocal line (including soft vocals, background hooks, and quiet bridges) in its original language with exact start/end seconds relative to 0.0s of THIS clip. Do NOT skip verses or summarize repeated choruses—transcribe every single sung line! Skip only pure silence or purely instrumental sections with no singing.',
+            input: [
+              {
+                type: 'text',
+                text: `Song: "${title || 'Unknown'}". ${styleTags ? `Style: ${styleTags}. ` : ''}This clip is ${winDurSec.toFixed(1)}s long (from ${(winStartMs / 1000).toFixed(1)}s to ${(winEndMs / 1000).toFixed(1)}s of the song). ${hintContext}Return EVERY sung line with exact start/end seconds relative to 0.0s of this clip.`,
+              },
+              {
+                type: 'audio',
+                data: sliceB64,
+                mime_type: 'audio/mpeg',
+              },
+            ],
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: transcribeSegmentSchema,
+            },
+            generation_config: {
+              max_output_tokens: 4096,
+              ...(MODEL_THINKING_LEVELS[activeModel] ? { thinking_level: MODEL_THINKING_LEVELS[activeModel] } : {}),
+            },
+            store: false,
+          };
+          return body;
+        },
+      });
+
+      const out = (parsed?.lines || [])
+        .filter((l) => l && typeof l.text === 'string' && l.text.trim())
+        .map((l, idx) => {
+          const relS = Math.max(0, Math.min(winDurSec - 0.1, Number(l.start) || 0));
+          const relE = Math.max(relS + 0.3, Math.min(winDurSec, Number(l.end) || relS + 2.2));
+          const s = Math.min(maxAudioMs - 300, Math.round(winStartMs + relS * 1000));
+          const e = Math.max(s + 350, Math.min(maxAudioMs, Math.round(winStartMs + relE * 1000)));
+          return {
+            id: idx,
+            text: l.text.trim(),
+            section: String(l.section || '').trim(),
+            sectionShort: '',
+            sectionNote: '',
+            intensity: /chorus/i.test(l.section || '') ? 'peak' : 'normal',
+            startMs: s,
+            endMs: e,
+            vocalStartMs: s,
+            vocalEndMs: e,
+            beats: null,
+            words: null,
+          };
+        });
+      return { cues: out, language: parsed?.language || '', modelUsed };
+    } catch {
+      return { cues: [], language: '', modelUsed: '' };
+    } finally {
+      try {
+        if (fs.existsSync(slicePath)) fs.unlinkSync(slicePath);
+      } catch {}
+    }
+  };
+
+  // Helper: scans for big uncovered vocal gaps and recovers any missed sung lines!
+  const recoverGapsIfAny = async (initialCues) => {
+    if (!vocalEnv || !findFfmpegBinary()) return { cues: initialCues, recoveredCount: 0, language: '' };
+    const gaps = detectMissedVocalGaps(initialCues, vocalEnv, effDurationSec, {
+      minGapMs: 10000,
+      minVocalSec: 2.2,
+      maxGaps: 4,
+    });
+    if (gaps.length === 0) return { cues: initialCues, recoveredCount: 0, language: '' };
+
+    const recovered = [];
+    let lang = '';
+    for (const gap of gaps) {
+      const seg = await transcribeAudioWindow(
+        gap.startMs,
+        gap.endMs,
+        'Vocals were detected in this specific section that were missed earlier. '
+      );
+      if (seg.cues.length > 0) {
+        recovered.push(...seg.cues);
+        if (!lang && seg.language) lang = seg.language;
+      }
+    }
+    if (recovered.length === 0) return { cues: initialCues, recoveredCount: 0, language: '' };
+    return {
+      cues: mergeRecoveredCues(initialCues, recovered, maxAudioMs),
+      recoveredCount: recovered.length,
+      language: lang,
+    };
+  };
 
   let uploadedFile = null;
   let audioInputPart = null;
@@ -379,17 +759,20 @@ export async function syncLyricsWithAudio({
 
     // Pass 1: Dedicated `gemini-3.5-transcribe` word-level timestamp alignment
     try {
+      const langHint = resolveBcp47Hint(sourceLanguage);
+      const transcribeConfig = {
+        mode: {
+          type: 'verbatim',
+          timestamp_granularities: ['word'],
+        },
+        ...(langHint ? { language_codes: [langHint] } : {}),
+      };
       const transcribeBody = {
         model: 'gemini-3.5-transcribe',
         input: [audioInputPart],
         store: false,
         generation_config: {
-          transcription_config: {
-            mode: {
-              type: 'verbatim',
-              timestamp_granularities: ['word'],
-            },
-          },
+          transcription_config: transcribeConfig,
         },
       };
 
@@ -409,22 +792,63 @@ export async function syncLyricsWithAudio({
         if (wordAnns.length >= 4) {
           if (cues.length === 0) {
             const builtRaw = buildCuesFromTranscriptWords(wordAnns);
-            const builtScored = repairAndScoreWordTimings(builtRaw, durationSec);
+            const builtScored = repairAndScoreWordTimings(builtRaw, effDurationSec);
             if (builtScored.timingQuality !== 'collapsed') {
-              return {
+              // Check for big skips (missed vocal sections!) BEFORE trusting Pass 1
+              const gaps = vocalEnv
+                ? detectMissedVocalGaps(builtScored.cues, vocalEnv, effDurationSec, { minGapMs: 10000, minVocalSec: 2.2, maxGaps: 5 })
+                : [];
+              const missedVocalSec = gaps.reduce((s, g) => s + (g.vocalSec || 0), 0);
+              const coveredSec = builtScored.cues.reduce(
+                (s, c) => s + Math.max(0, (c.endMs - c.startMs) / 1000),
+                0
+              );
+              // If STT missed >45% of vocal content on a long song, prefer chunked multimodal Pass 2!
+              const severelyIncomplete =
+                effDurationSec >= 60 &&
+                ((gaps.length >= 2 && missedVocalSec > coveredSec * 0.8) ||
+                  (builtScored.cues.length < 5 && missedVocalSec >= 8));
+
+              if (!severelyIncomplete) {
+                let finalCues = builtScored.cues;
+                let recoveredCount = 0;
+                if (gaps.length > 0) {
+                  const rec = await recoverGapsIfAny(finalCues);
+                  finalCues = rec.cues;
+                  recoveredCount = rec.recoveredCount;
+                  if (recoveredCount > 0) {
+                    const ref = await refineCuesWithAudioCadence(finalCues, audioPath).catch(() => null);
+                    if (ref?.cues) finalCues = ref.cues;
+                  }
+                }
+                return {
+                  cues: finalCues,
+                  timingSource: 'ai-word',
+                  confidence: 0.9,
+                  modelUsed: 'gemini-3.5-transcribe',
+                  transcriptWordCount: wordAnns.length,
+                  matchedCount: wordAnns.length,
+                  totalCount: wordAnns.length,
+                  recoveredGapLines: recoveredCount,
+                };
+              }
+              transcribeError = `transcribe missed ${Math.round(missedVocalSec)}s of vocals — switching to full-song chunked aligner`;
+              bestResult = {
                 cues: builtScored.cues,
                 timingSource: 'ai-word',
-                confidence: 0.9,
+                confidence: 0.55,
                 modelUsed: 'gemini-3.5-transcribe',
                 transcriptWordCount: wordAnns.length,
                 matchedCount: wordAnns.length,
                 totalCount: wordAnns.length,
               };
+            } else {
+              transcribeError = `word timestamps burst-collapsed (${builtScored.medianCps} cps) — switching to multimodal audio aligner`;
             }
-            transcribeError = `word timestamps burst-collapsed (${builtScored.medianCps} cps) — switching to multimodal audio aligner`;
           } else {
-            const aligned = alignCuesToTranscriptWords(cues, wordAnns, durationSec, {
+            const aligned = alignCuesToTranscriptWords(cues, wordAnns, effDurationSec, {
               trustGuideWindows,
+              vocalEnvelope: vocalEnv,
             });
             if (aligned.confidence >= 0.42 && aligned.timingQuality !== 'collapsed') {
               return {
@@ -459,69 +883,87 @@ export async function syncLyricsWithAudio({
       transcribeError = e?.message || 'transcribe unavailable';
     }
 
-    // Pass 2: Multimodal Gemini audio alignment (precise line start/end seconds!)
-    const multimodalModels = getFallbackChain(model, true);
-
+    // Pass 2: Multimodal Gemini audio alignment (precise line start/end seconds + chunked zero-skip transcription!)
     if (cues.length === 0) {
-      // Pure audio transcription fallback
-      const schema = {
-        type: 'object',
-        properties: {
-          language: { type: 'string', description: 'ISO 639-1 language code of the main vocals (e.g. en, ja, ar, pt, es).' },
-          lines: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: {
-                start: { type: 'number', description: 'Start time in seconds (e.g. 12.4).' },
-                end: { type: 'number', description: 'End time in seconds (e.g. 16.1).' },
-                text: { type: 'string', description: 'Exact sung lyric line in original language.' },
-                section: { type: 'string', description: 'Optional section label like Verse, Chorus, Bridge.' },
-              },
-              required: ['start', 'end', 'text'],
-            },
-          },
-        },
-        required: ['lines'],
-      };
+      // For songs > 105s when FFmpeg is available, transcribe in overlapping ~80s chunks so Gemini
+      // NEVER skips mid-song verses or hits output token truncation!
+      if (effDurationSec > 105 && findFfmpegBinary()) {
+        const chunkMs = 80000;
+        const overlapMs = 5000;
+        let merged = [];
+        let detectedLang = 'auto';
+        let lastModelUsed = multimodalModels[0];
 
-      const { text, modelUsed } = await callInteractionWithFallback({
+        for (let s = 0; s < maxAudioMs; s += chunkMs) {
+          const wStart = s === 0 ? 0 : Math.max(0, s - overlapMs);
+          const wEnd = Math.min(maxAudioMs, s + chunkMs);
+          if (wEnd - wStart < 3000) break;
+          const seg = await transcribeAudioWindow(wStart, wEnd);
+          if (seg.cues.length > 0) {
+            merged = mergeRecoveredCues(merged, seg.cues, maxAudioMs);
+          }
+          if (seg.language && detectedLang === 'auto') detectedLang = seg.language;
+          if (seg.modelUsed) lastModelUsed = seg.modelUsed;
+          if (wEnd >= maxAudioMs) break;
+        }
+
+        if (merged.length > 0) {
+          const rec = await recoverGapsIfAny(merged);
+          const finalMerged = rec.cues;
+          if (detectedLang === 'auto' && rec.language) detectedLang = rec.language;
+          const refinedChunked = await refineCuesWithAudioCadence(finalMerged, audioPath).catch(() => ({
+            cues: finalMerged,
+          }));
+          return {
+            cues: refinedChunked.cues,
+            sourceLanguage: detectedLang,
+            timingSource: 'ai-line',
+            confidence: 0.86,
+            modelUsed: lastModelUsed,
+            recoveredGapLines: rec.recoveredCount,
+          };
+        }
+      }
+
+      // Single-shot transcription for shorter songs (<= 105s) or when FFmpeg is absent, followed by vocal-gap recovery!
+      const { parsed, modelUsed } = await callInteractionWithFallback({
         apiKey: cleanKey,
         endpoint: V1BETA_INTERACTIONS,
         models: multimodalModels,
         timeoutMs: 120000,
+        expectJson: true,
         buildBody: (activeModel) => {
           const body = {
             model: activeModel,
             system_instruction:
-              'You are a precision karaoke lyric aligner. Listen to the entire song audio carefully and transcribe every sung line in its original language with exact vocal start and end timestamps in seconds (decimal precision like 14.3). Skip purely instrumental intros/breaks. Never invent lyrics that are not sung.',
+              'You are a precision karaoke lyric aligner. Listen to the entire song audio carefully from 0.0s to the end and transcribe EVERY sung line in its original language with exact vocal start and end timestamps in seconds (decimal precision like 14.3). Do NOT skip verses, bridges, or repeated choruses. Skip purely instrumental intros/breaks. Never invent lyrics that are not sung.',
             input: [
               {
                 type: 'text',
-                text: `Song: "${title || 'Unknown'}". ${styleTags ? `Style: ${styleTags}. ` : ''}${durationSec ? `Total duration: ${durationSec.toFixed(1)} seconds. ` : ''}Return accurate sung lines with start/end seconds.`,
+                text: `Song: "${title || 'Unknown'}". ${styleTags ? `Style: ${styleTags}. ` : ''}${effDurationSec ? `Total duration: ${effDurationSec.toFixed(1)} seconds. ` : ''}Return every accurate sung line with start/end seconds.`,
               },
               audioInputPart,
             ],
             response_format: {
               type: 'text',
               mime_type: 'application/json',
-              schema,
+              schema: transcribeSegmentSchema,
+            },
+            generation_config: {
+              max_output_tokens: 8192,
+              ...(MODEL_THINKING_LEVELS[activeModel] ? { thinking_level: MODEL_THINKING_LEVELS[activeModel] } : {}),
             },
             store: false,
           };
-          const tl = MODEL_THINKING_LEVELS[activeModel];
-          if (tl) body.generation_config = { thinking_level: tl };
           return body;
         },
       });
 
-      const parsed = JSON.parse(stripJsonFences(text));
-      const maxMs = durationSec > 0 ? Math.round(durationSec * 1000) : 600000;
       const outCues = (parsed.lines || [])
         .filter((l) => l && typeof l.text === 'string' && l.text.trim())
         .map((l, idx) => {
-          const s = Math.max(0, Math.min(maxMs - 300, Math.round(Number(l.start) * 1000)));
-          const e = Math.max(s + 350, Math.min(maxMs, Math.round(Number(l.end) * 1000)));
+          const s = Math.max(0, Math.min(maxAudioMs - 300, Math.round(Number(l.start) * 1000)));
+          const e = Math.max(s + 350, Math.min(maxAudioMs, Math.round(Number(l.end) * 1000)));
           return {
             id: idx,
             text: l.text.trim(),
@@ -539,15 +981,17 @@ export async function syncLyricsWithAudio({
         })
         .sort((a, b) => a.startMs - b.startMs);
 
-      const refinedEmpty = await refineCuesWithAudioCadence(outCues, audioPath).catch(() => ({
-        cues: outCues,
+      const rec = await recoverGapsIfAny(outCues);
+      const refinedEmpty = await refineCuesWithAudioCadence(rec.cues, audioPath).catch(() => ({
+        cues: rec.cues,
       }));
       return {
         cues: refinedEmpty.cues,
-        sourceLanguage: parsed.language || 'auto',
+        sourceLanguage: parsed.language || rec.language || 'auto',
         timingSource: 'ai-line',
-        confidence: 0.82,
+        confidence: 0.84,
         modelUsed,
+        recoveredGapLines: rec.recoveredCount,
       };
     }
 
@@ -581,11 +1025,12 @@ export async function syncLyricsWithAudio({
       required: ['timings'],
     };
 
-    const { text, modelUsed } = await callInteractionWithFallback({
+    const { parsed, modelUsed } = await callInteractionWithFallback({
       apiKey: cleanKey,
       endpoint: V1BETA_INTERACTIONS,
       models: multimodalModels,
       timeoutMs: 120000,
+      expectJson: true,
       buildBody: (activeModel) => {
         const body = {
           model: activeModel,
@@ -594,7 +1039,7 @@ export async function syncLyricsWithAudio({
           input: [
             {
               type: 'text',
-              text: `Song: "${title || 'Track'}". ${styleTags ? `Style: ${styleTags}. ` : ''}${durationSec ? `Exact audio duration: ${durationSec.toFixed(2)}s. ` : ''}Align all ${cues.length} lines:\n${numberedLines}`,
+              text: `Song: "${title || 'Track'}". ${styleTags ? `Style: ${styleTags}. ` : ''}${effDurationSec ? `Exact audio duration: ${effDurationSec.toFixed(2)}s. ` : ''}Align all ${cues.length} lines (return indices 0..${cues.length - 1}):\n${numberedLines}`,
             },
             audioInputPart,
           ],
@@ -603,19 +1048,26 @@ export async function syncLyricsWithAudio({
             mime_type: 'application/json',
             schema: alignSchema,
           },
+          generation_config: {
+            max_output_tokens: 8192,
+            ...(MODEL_THINKING_LEVELS[activeModel] ? { thinking_level: MODEL_THINKING_LEVELS[activeModel] } : {}),
+          },
           store: false,
         };
-        const tl = MODEL_THINKING_LEVELS[activeModel];
-        if (tl) body.generation_config = { thinking_level: tl };
         return body;
       },
     });
 
-    const parsed = JSON.parse(stripJsonFences(text));
     const timingByIdx = new Map();
-    for (const row of parsed.timings || []) {
-      if (typeof row?.i === 'number' && Number.isFinite(row.s) && Number.isFinite(row.e)) {
-        timingByIdx.set(row.i, {
+    const rawRows = Array.isArray(parsed?.timings) ? parsed.timings : [];
+    // Detect 1-based index drift (e.g. model returned 1..N instead of 0..N-1)
+    const hasZero = rawRows.some((r) => r?.i === 0);
+    const hasExactLen = rawRows.some((r) => r?.i === cues.length);
+    const idxShift = !hasZero && hasExactLen ? -1 : 0;
+    for (const row of rawRows) {
+      const ri = typeof row?.i === 'number' ? row.i + idxShift : -1;
+      if (ri >= 0 && ri < cues.length && Number.isFinite(row.s) && Number.isFinite(row.e)) {
+        timingByIdx.set(ri, {
           s: Math.max(0, Math.round(row.s * 1000)),
           e: Math.max(0, Math.round(row.e * 1000)),
           m: typeof row.m === 'number' && Number.isFinite(row.m) ? Math.round(row.m * 1000) : null,
@@ -630,7 +1082,7 @@ export async function syncLyricsWithAudio({
       );
     }
 
-    const maxMs = durationSec > 0 ? Math.round(durationSec * 1000) : 600000;
+    const maxMs = maxAudioMs;
     const out = cues.map((cue, idx) => {
       const hit = timingByIdx.get(idx);
       if (!hit) return { ...cue, words: null, beats: null, _missing: true };
@@ -716,13 +1168,13 @@ export async function transcribeYouTubeAudio({
   }
 
   const models = getFallbackChain(model, true);
-  // Tighter 105s clips with 6s overlap so Gemini NEVER skips long mid-song verses (only used when video has ZERO YouTube captions!)
-  const clipLen = 105;
-  const overlapSec = 6;
+  // Tight 75s clips with 5s overlap + 8192 output tokens so Gemini NEVER truncates or skips mid-song verses!
+  const clipLen = 75;
+  const overlapSec = 5;
   const totalSec = durationSec > 0 ? Math.min(durationSec, 1200) : 0;
   const clips = [];
 
-  if (totalSec === 0 || totalSec <= 125) {
+  if (totalSec === 0 || totalSec <= 90) {
     clips.push({ startSec: 0, endSec: totalSec, unclipped: true });
   } else {
     for (let s = 0; s < totalSec; s += clipLen) {
@@ -780,20 +1232,21 @@ export async function transcribeYouTubeAudio({
       };
     }
 
-    const { text, modelUsed } = await callInteractionWithFallback({
+    const { parsed, modelUsed } = await callInteractionWithFallback({
       apiKey: cleanKey,
       endpoint: V1BETA_INTERACTIONS,
       models,
       timeoutMs: 120000,
+      expectJson: true,
       buildBody: (activeModel) => {
         const body = {
           model: activeModel,
           system_instruction:
-            'Listen carefully to the vocals/speech in this YouTube video clip and return accurate timestamped 2–5 second lyric lines. For each line provide: (1) `original` in its exact native script/language, (2) `english` meaning translation, and (3) `phonetic` respelling using plain everyday English letters and hyphens so an English speaker reading aloud sounds just like the singer (NEVER use IPA symbols; keep one space per spoken word). Timestamps start at 0.0 relative to this clip. Skip purely instrumental silence.',
+            'Listen carefully to EVERY second of vocals/speech in this YouTube video clip from 0.0s to the end and return accurate timestamped 2–5 second lyric lines without skipping any verse, bridge, or repeated chorus. For each line provide: (1) `original` in its exact native script/language, (2) `english` meaning translation, and (3) `phonetic` respelling using plain everyday English letters and hyphens so an English speaker reading aloud sounds just like the singer (NEVER use IPA symbols; keep one space per spoken word). Timestamps start at 0.0 relative to this clip. Skip purely instrumental silence.',
           input: [
             {
               type: 'text',
-              text: `${videoTitle ? `Video title: "${videoTitle}". ` : ''}Transcribe the vocals with original, english, and sounds-like phonetic English lines.`,
+              text: `${videoTitle ? `Video title: "${videoTitle}". ` : ''}Transcribe EVERY sung line in this clip with original, english, and sounds-like phonetic English lines.`,
             },
             videoPart,
           ],
@@ -802,16 +1255,17 @@ export async function transcribeYouTubeAudio({
             mime_type: 'application/json',
             schema,
           },
+          generation_config: {
+            max_output_tokens: 8192,
+            ...(MODEL_THINKING_LEVELS[activeModel] ? { thinking_level: MODEL_THINKING_LEVELS[activeModel] } : {}),
+          },
           store: false,
         };
-        const tl = MODEL_THINKING_LEVELS[activeModel];
-        if (tl) body.generation_config = { thinking_level: tl };
         return body;
       },
     });
 
     lastModel = modelUsed;
-    const parsed = JSON.parse(stripJsonFences(text));
     if (parsed.language && detectedLang === 'auto') detectedLang = parsed.language;
 
     const offsetMs = clip.unclipped ? 0 : clip.startSec * 1000;
@@ -821,15 +1275,15 @@ export async function transcribeYouTubeAudio({
       if (!orig) continue;
       const startMs = offsetMs + Math.max(0, Math.round(Number(row.start) * 1000));
       const endMs = Math.max(startMs + 350, offsetMs + Math.round(Number(row.end) * 1000));
-      // Skip duplicate lines captured inside the 6s clip overlap window
+      // Only skip genuine duplicates captured inside the 5s clip overlap window
       const prev = allCues[allCues.length - 1];
       if (
         dedupeBeforeMs > 0 &&
-        startMs < dedupeBeforeMs + 1200 &&
+        startMs < dedupeBeforeMs + 1400 &&
         prev &&
-        (Math.abs(startMs - prev.startMs) < 1800 ||
-          prev.text.toLowerCase() === orig.toLowerCase() ||
-          startMs < prev.endMs - 250)
+        (prev.text.toLowerCase() === orig.toLowerCase() ||
+          normalizedWordOverlap(prev.text, orig) >= 0.65 ||
+          (startMs < prev.endMs - 300 && Math.abs(startMs - prev.startMs) < 900))
       ) {
         continue;
       }
@@ -1031,7 +1485,7 @@ export async function transformLyrics({
     required: ['items'],
   };
 
-  const batchSize = 26;
+  const batchSize = 20;
   const batches = [];
   for (let start = 0; start < unique.length; start += batchSize) {
     batches.push(unique.slice(start, start + batchSize));
@@ -1040,8 +1494,50 @@ export async function transformLyrics({
   const resultMap = {};
   let detectedLanguage = sourceLang || 'auto';
   let lastModel = models[0];
+  let lastBatchError = null;
+  const targetLangBase = (mode === 'english' ? 'en' : String(targetLangCode || 'en')).toLowerCase().split(/[-_]/)[0];
+  const expectedScriptRe = mode === 'translate' ? NON_LATIN_TARGET_RE[targetLangBase] || null : null;
 
-  const runBatch = async (batchItems) => {
+  const applyParsedItems = (items, targetList) => {
+    const got = new Set();
+    if (!Array.isArray(items) || items.length === 0) return got;
+
+    // Auto-detect 1-based index drift (e.g., 1..N instead of 0..N-1)
+    const numericIndices = items.map((r) => r?.i).filter((n) => typeof n === 'number' && Number.isInteger(n));
+    const hasZero = numericIndices.includes(0);
+    const hasExactLen = numericIndices.includes(targetList.length);
+    const shift = !hasZero && hasExactLen ? -1 : 0;
+
+    let mappedByIndex = 0;
+    for (const row of items) {
+      const idx = typeof row?.i === 'number' ? row.i + shift : -1;
+      const val = typeof row?.t === 'string' ? row.t.replace(/\s*\\n\s*/g, '\n').trim() : '';
+      if (idx >= 0 && idx < targetList.length && val) {
+        for (const cueId of targetList[idx].ids) {
+          resultMap[cueId] = val;
+        }
+        got.add(idx);
+        mappedByIndex++;
+      }
+    }
+
+    // Positional fallback if model omitted valid `i` fields but returned exact line count
+    if (mappedByIndex === 0 && items.length === targetList.length) {
+      for (let idx = 0; idx < items.length; idx++) {
+        const val = typeof items[idx]?.t === 'string' ? items[idx].t.replace(/\s*\\n\s*/g, '\n').trim() : '';
+        if (val) {
+          for (const cueId of targetList[idx].ids) {
+            resultMap[cueId] = val;
+          }
+          got.add(idx);
+        }
+      }
+    }
+
+    return got;
+  };
+
+  const requestBatch = async (batchItems, modelList, extraInstruction = '') => {
     const promptLines = batchItems
       .map((item, idx) => `${idx}|${item.text.replace(/\n/g, ' \\n ')}`)
       .join('\n');
@@ -1054,94 +1550,103 @@ export async function transformLyrics({
       .filter(Boolean)
       .join(' | ');
 
-    const { text, modelUsed } = await callInteractionWithFallback({
+    const { parsed, modelUsed } = await callInteractionWithFallback({
       apiKey: cleanKey,
       endpoint: V1_INTERACTIONS,
-      models,
-      timeoutMs: 60000,
+      models: modelList,
+      timeoutMs: 65000,
+      expectJson: true,
       buildBody: (activeModel) => {
         const body = {
           model: activeModel,
-          system_instruction: systemInstruction,
+          system_instruction: extraInstruction
+            ? `${systemInstruction}\n${extraInstruction}`
+            : systemInstruction,
           input: `${header ? header + '\n\n' : ''}Transform all ${batchItems.length} lines (return indices 0..${batchItems.length - 1}):\n${promptLines}`,
           response_format: {
             type: 'text',
             mime_type: 'application/json',
             schema,
           },
+          generation_config: {
+            max_output_tokens: 4096,
+            ...(MODEL_THINKING_LEVELS[activeModel] ? { thinking_level: MODEL_THINKING_LEVELS[activeModel] } : {}),
+          },
           store: false,
         };
-        const tl = MODEL_THINKING_LEVELS[activeModel];
-        if (tl) body.generation_config = { thinking_level: tl };
         return body;
       },
     });
 
     lastModel = modelUsed;
-    const parsed = JSON.parse(stripJsonFences(text));
-    if (parsed.detectedLanguage && (!detectedLanguage || detectedLanguage === 'auto')) {
+    if (parsed?.detectedLanguage && (!detectedLanguage || detectedLanguage === 'auto')) {
       detectedLanguage = parsed.detectedLanguage;
     }
+    return parsed?.items || [];
+  };
 
-    const got = new Set();
-    for (const row of parsed.items || []) {
-      const idx = row?.i;
-      const val = typeof row?.t === 'string' ? row.t.replace(/\s*\\n\s*/g, '\n').trim() : '';
-      if (typeof idx === 'number' && idx >= 0 && idx < batchItems.length && val) {
-        for (const cueId of batchItems[idx].ids) {
-          resultMap[cueId] = val;
+  const runBatch = async (batchItems) => {
+    let got = new Set();
+    try {
+      const items = await requestBatch(batchItems, models);
+      got = applyParsedItems(items, batchItems);
+    } catch (err) {
+      if (err?.code === 'AUTH_ERROR' || err?.code === 'NO_KEY') throw err;
+      lastBatchError = err;
+    }
+
+    // Script validation: if translating into a non-Latin script (e.g. Arabic) and model lazily echoed Latin text,
+    // retry once with stronger model (`gemini-4-hydrogen` first) and explicit script reminder!
+    if (expectedScriptRe && got.size >= 3) {
+      let scriptHits = 0;
+      for (const idx of got) {
+        const sampleId = batchItems[idx]?.ids?.[0];
+        if (sampleId !== undefined && expectedScriptRe.test(resultMap[sampleId] || '')) {
+          scriptHits++;
         }
-        got.add(idx);
+      }
+      if (scriptHits < Math.ceil(got.size * 0.35)) {
+        try {
+          const strongerModels = ['gemini-4-hydrogen', ...models.filter((m) => m !== 'gemini-4-hydrogen')];
+          const retryItems = await requestBatch(
+            batchItems,
+            strongerModels,
+            `CRITICAL: Every single output line MUST be translated into native ${langInfo.name} (${langInfo.nativeName}) script. Do NOT echo English or untranslated text!`
+          );
+          const retryGot = applyParsedItems(retryItems, batchItems);
+          if (retryGot.size > 0) got = retryGot;
+        } catch {
+          // keep best effort
+        }
       }
     }
 
-    // Targeted single repair pass for any missing line in this batch
+    // Targeted repair pass for ANY missing lines (even if all lines in batch were missed!)
     const missing = batchItems.filter((_, idx) => !got.has(idx));
-    if (missing.length > 0 && missing.length < batchItems.length) {
-      const repairLines = missing
-        .map((it, idx) => `${idx}|${it.text.replace(/\n/g, ' \\n ')}`)
-        .join('\n');
-      try {
-        const rep = await callInteractionWithFallback({
-          apiKey: cleanKey,
-          endpoint: V1_INTERACTIONS,
-          models,
-          timeoutMs: 45000,
-          buildBody: (activeModel) => {
-            const body = {
-              model: activeModel,
-              system_instruction: systemInstruction,
-              input: `Return output for ALL ${missing.length} missing lines (indices 0..${missing.length - 1}):\n${repairLines}`,
-              response_format: {
-                type: 'text',
-                mime_type: 'application/json',
-                schema,
-              },
-              store: false,
-            };
-            const tl = MODEL_THINKING_LEVELS[activeModel];
-            if (tl) body.generation_config = { thinking_level: tl };
-            return body;
-          },
-        });
-        const repParsed = JSON.parse(stripJsonFences(rep.text));
-        for (const row of repParsed.items || []) {
-          const idx = row?.i;
-          const val = typeof row?.t === 'string' ? row.t.replace(/\s*\\n\s*/g, '\n').trim() : '';
-          if (typeof idx === 'number' && idx >= 0 && idx < missing.length && val) {
-            for (const cueId of missing[idx].ids) {
-              resultMap[cueId] = val;
-            }
-          }
+    if (missing.length > 0) {
+      const repairChunks =
+        missing.length > 10
+          ? [missing.slice(0, Math.ceil(missing.length / 2)), missing.slice(Math.ceil(missing.length / 2))]
+          : [missing];
+      const repairModels = models.length > 1 ? [...models.slice(1), models[0]] : models;
+      for (const chunk of repairChunks) {
+        try {
+          const repItems = await requestBatch(
+            chunk,
+            repairModels,
+            `Return output for ALL ${chunk.length} lines (indices 0..${chunk.length - 1}). Do not skip any line.`
+          );
+          applyParsedItems(repItems, chunk);
+        } catch (err) {
+          if (err?.code === 'AUTH_ERROR' || err?.code === 'NO_KEY') throw err;
+          lastBatchError = err;
         }
-      } catch {
-        // leave missing lines unfilled rather than crashing entire track
       }
     }
   };
 
-  // Run up to 3 batches concurrently
-  const concurrency = 3;
+  // Run up to 2 batches concurrently (avoids free-tier 429 burst spikes while staying fast)
+  const concurrency = 2;
   let cursor = 0;
   const workers = Array.from({ length: Math.min(concurrency, batches.length) }, async () => {
     while (cursor < batches.length) {
@@ -1150,6 +1655,10 @@ export async function transformLyrics({
     }
   });
   await Promise.all(workers);
+
+  if (Object.keys(resultMap).length === 0 && lastBatchError) {
+    throw lastBatchError;
+  }
 
   return {
     map: resultMap,
@@ -1206,11 +1715,12 @@ export async function designMoodTheme({
   };
 
   const models = getFallbackChain(model, false);
-  const { text, modelUsed } = await callInteractionWithFallback({
+  const { parsed, modelUsed } = await callInteractionWithFallback({
     apiKey,
     endpoint: V1_INTERACTIONS,
     models,
     timeoutMs: 30000,
+    expectJson: true,
     buildBody: (activeModel) => {
       const body = {
         model: activeModel,
@@ -1238,7 +1748,6 @@ export async function designMoodTheme({
     },
   });
 
-  const parsed = JSON.parse(stripJsonFences(text));
   return { mood: mergeAiMood(baseMood, parsed), modelUsed };
 }
 
@@ -1298,11 +1807,12 @@ export async function analyzeSongInsights({
   };
 
   const models = getFallbackChain(model, false);
-  const { text, modelUsed } = await callInteractionWithFallback({
+  const { parsed, modelUsed } = await callInteractionWithFallback({
     apiKey,
     endpoint: V1_INTERACTIONS,
     models,
     timeoutMs: 45000,
+    expectJson: true,
     buildBody: (activeModel) => {
       const body = {
         model: activeModel,
@@ -1330,7 +1840,6 @@ export async function analyzeSongInsights({
     },
   });
 
-  const parsed = JSON.parse(stripJsonFences(text));
   return {
     insights: {
       detectedLanguage: parsed.detectedLanguage || sourceLanguage || 'auto',

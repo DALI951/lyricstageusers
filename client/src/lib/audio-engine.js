@@ -60,6 +60,8 @@ export class AudioReactiveEngine {
     this.reverbDry = null;
     this.reverbWet = null;
     this.convolver = null;
+    this.convolverInput = null;
+    this.convolverConnected = false;
     this.compBypassGain = null;
     this.compWetGain = null;
     this.compressor = null;
@@ -171,17 +173,16 @@ export class AudioReactiveEngine {
       this.widthSideGainR.connect(wMerge, 0, 1);
       node = wMerge;
 
-      // --- Stage 3: Procedural Stereo Reverb ---
+      // --- Stage 3: Procedural Stereo Reverb (lazy-connected only when reverbMix > 0 to save CPU!) ---
       this.reverbDry = ctx.createGain();
       this.reverbWet = ctx.createGain();
-      this.convolver = ctx.createConvolver();
-      this.convolver.buffer = buildImpulseResponse(ctx, 2.0, 2.9);
+      this.convolverInput = node;
+      this.convolver = null;
+      this.convolverConnected = false;
 
       const postMix = ctx.createGain();
       node.connect(this.reverbDry);
       this.reverbDry.connect(postMix);
-      node.connect(this.convolver);
-      this.convolver.connect(this.reverbWet);
       this.reverbWet.connect(postMix);
 
       // --- Stage 3b: Optional Smart Auto-Level / Loudness Normalizer ---
@@ -247,6 +248,27 @@ export class AudioReactiveEngine {
     }
     const rm = Math.max(0, Math.min(0.65, this.reverbMix));
     if (this.reverbDry && this.reverbWet) {
+      if (rm > 0.005 && !this.convolverConnected && this.convolverInput) {
+        try {
+          if (!this.convolver) {
+            this.convolver = this.ctx.createConvolver();
+            this.convolver.buffer = buildImpulseResponse(this.ctx, 2.0, 2.9);
+          }
+          this.convolverInput.connect(this.convolver);
+          this.convolver.connect(this.reverbWet);
+          this.convolverConnected = true;
+        } catch {
+          // ignore
+        }
+      } else if (rm <= 0.005 && this.convolverConnected && this.convolver) {
+        try {
+          this.convolverInput?.disconnect(this.convolver);
+          this.convolver.disconnect();
+          this.convolverConnected = false;
+        } catch {
+          // ignore
+        }
+      }
       this.reverbDry.gain.setTargetAtTime(1 - rm * 0.32, now, 0.03);
       this.reverbWet.gain.setTargetAtTime(rm, now, 0.03);
     }
@@ -293,6 +315,16 @@ export class AudioReactiveEngine {
     } else {
       this.fadeGain.gain.setTargetAtTime(this.fadeLevel, now, 0.02);
     }
+  }
+
+  hasActiveDsp() {
+    return (
+      this.vocalRemoval > 0.01 ||
+      this.reverbMix > 0.005 ||
+      Math.abs(this.stereoWidth - 1.0) > 0.02 ||
+      this.loudnessNorm ||
+      this.eqGains.some((g) => Math.abs(g) > 0.05)
+    );
   }
 
   resume() {

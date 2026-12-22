@@ -276,3 +276,174 @@ export async function refineCuesWithAudioCadence(cues, audioPath, { overwriteExi
 
   return { cues: out, refinedCount };
 }
+
+/**
+ * Checks whether a caption/lyric cue list is empty, pure `[Music]`/`[Applause]` noise,
+ * or severely sparse relative to the song's duration (common with YouTube auto-ASR on music).
+ */
+export function isSparseOrNonVocalCaptions(cues, durationSec = 0) {
+  if (!Array.isArray(cues) || cues.length === 0) return true;
+  const real = cues.filter((c) => {
+    const t = String(c?.text || '').trim();
+    if (!t || NON_VOCAL_RE.test(t)) return false;
+    return /[\p{L}\p{N}]/u.test(t);
+  });
+  if (real.length === 0) return true;
+  if (durationSec >= 55 && real.length < 4) return true;
+  if (durationSec >= 90) {
+    const firstStart = Number(real[0].startMs) || 0;
+    const lastEnd = Number(real[real.length - 1].endMs) || firstStart;
+    const coveredSec = Math.max(0, (lastEnd - firstStart) / 1000);
+    if (coveredSec < durationSec * 0.25 && real.length < 10) return true;
+  }
+  return false;
+}
+
+/**
+ * Scans an extracted 20ms vocal prominence envelope against transcribed `cues` to locate
+ * uncovered time windows (>= `minGapMs`) where real singing vocals are present in the audio
+ * (big skips where lyrics are heard in the song but were missed by transcription!).
+ *
+ * Returns sorted `[{ startMs, endMs, vocalSec, activeFrac }]` windows ready for targeted
+ * segment recovery transcription.
+ */
+export function detectMissedVocalGaps(
+  cues,
+  env,
+  durationSec = 0,
+  {
+    minGapMs = 10000,
+    minVocalSec = 2.2,
+    padMs = 1500,
+    maxWindowMs = 65000,
+    maxGaps = 5,
+  } = {}
+) {
+  if (!env || !env.vocal || env.nFrames < 50) return [];
+
+  const totalMs = Math.max(
+    env.durationMs || 0,
+    durationSec > 0 ? Math.round(durationSec * 1000) : 0
+  );
+  if (totalMs < minGapMs) return [];
+
+  const realCues = (Array.isArray(cues) ? cues : [])
+    .filter((c) => c && Number.isFinite(Number(c.startMs)) && !NON_VOCAL_RE.test(String(c.text || '').trim()))
+    .map((c) => ({
+      startMs: Math.max(0, Math.round(Number(c.startMs))),
+      endMs: Math.max(Math.round(Number(c.startMs)) + 300, Math.round(Number(c.endMs) || Number(c.startMs) + 2000)),
+    }))
+    .sort((a, b) => a.startMs - b.startMs);
+
+  // Merge overlapping/adjacent covered intervals (treat <= 1.2s between lines as covered)
+  const covered = [];
+  for (const c of realCues) {
+    const prev = covered[covered.length - 1];
+    if (prev && c.startMs <= prev.endMs + 1200) {
+      prev.endMs = Math.max(prev.endMs, c.endMs);
+    } else {
+      covered.push({ startMs: c.startMs, endMs: c.endMs });
+    }
+  }
+
+  // Calibrate vocal threshold from existing sung cues when available, blended with global floor
+  const sungSamples = [];
+  for (const seg of covered) {
+    const f0 = Math.max(0, Math.floor(seg.startMs / env.hopMs));
+    const f1 = Math.min(env.nFrames - 1, Math.ceil(seg.endMs / env.hopMs));
+    for (let f = f0; f <= f1; f += 2) sungSamples.push(env.vocal[f]);
+  }
+  let vocalThresh = Math.max(
+    env.globalP15 + 0.34 * Math.max(1e-4, env.globalP85 - env.globalP15),
+    env.globalP50 * 0.92
+  );
+  if (sungSamples.length >= 40) {
+    sungSamples.sort((a, b) => a - b);
+    const cueP35 = sungSamples[Math.floor(sungSamples.length * 0.35)] || 0;
+    const cueP65 = sungSamples[Math.floor(sungSamples.length * 0.65)] || 0;
+    if (cueP65 > env.globalP15 * 1.4) {
+      vocalThresh = Math.max(env.globalP15 * 1.35, Math.min(vocalThresh, cueP35 * 0.92));
+    }
+  }
+  vocalThresh = Math.max(0.008, vocalThresh);
+
+  // Build candidate uncovered intervals across [0, totalMs]
+  const rawGaps = [];
+  let cursor = 0;
+  for (const seg of covered) {
+    if (seg.startMs - cursor >= minGapMs) {
+      rawGaps.push({ startMs: cursor, endMs: seg.startMs });
+    }
+    cursor = Math.max(cursor, seg.endMs);
+  }
+  if (totalMs - cursor >= minGapMs) {
+    rawGaps.push({ startMs: cursor, endMs: totalMs });
+  }
+
+  const missed = [];
+  for (const gap of rawGaps) {
+    const f0 = Math.max(0, Math.floor(gap.startMs / env.hopMs));
+    const f1 = Math.min(env.nFrames - 1, Math.ceil(gap.endMs / env.hopMs));
+    const len = f1 - f0 + 1;
+    if (len < 30) continue;
+
+    // 180ms moving average to ignore isolated drum hits / snare transients
+    let activeFrames = 0;
+    let firstActive = -1;
+    let lastActive = -1;
+    const half = 4;
+    for (let f = f0; f <= f1; f++) {
+      let sum = 0;
+      let cnt = 0;
+      for (let d = -half; d <= half; d++) {
+        const k = f + d;
+        if (k >= f0 && k <= f1) {
+          sum += env.vocal[k];
+          cnt++;
+        }
+      }
+      if (sum / (cnt || 1) >= vocalThresh) {
+        activeFrames++;
+        if (firstActive === -1) firstActive = f;
+        lastActive = f;
+      }
+    }
+
+    const vocalSec = (activeFrames * env.hopMs) / 1000;
+    const activeFrac = activeFrames / len;
+    if (vocalSec < minVocalSec || (activeFrac < 0.16 && vocalSec < 3.6)) continue;
+
+    const spanStart = Math.max(gap.startMs, Math.max(0, firstActive * env.hopMs - padMs));
+    const spanEnd = Math.min(gap.endMs, Math.min(totalMs, lastActive * env.hopMs + padMs));
+    if (spanEnd - spanStart < 4000) continue;
+
+    // Split huge uncovered vocal spans (> maxWindowMs) into clean overlapping chunks
+    if (spanEnd - spanStart > maxWindowMs) {
+      const step = maxWindowMs - 4000;
+      for (let s = spanStart; s < spanEnd; s += step) {
+        const e = Math.min(spanEnd, s + maxWindowMs);
+        missed.push({
+          startMs: s,
+          endMs: e,
+          vocalSec: Number(vocalSec.toFixed(1)),
+          activeFrac: Number(activeFrac.toFixed(2)),
+        });
+        if (e >= spanEnd) break;
+      }
+    } else {
+      missed.push({
+        startMs: spanStart,
+        endMs: spanEnd,
+        vocalSec: Number(vocalSec.toFixed(1)),
+        activeFrac: Number(activeFrac.toFixed(2)),
+      });
+    }
+  }
+
+  // Prioritize the largest vocal gaps if more than maxGaps
+  if (missed.length > maxGaps) {
+    missed.sort((a, b) => b.vocalSec - a.vocalSec);
+    return missed.slice(0, maxGaps).sort((a, b) => a.startMs - b.startMs);
+  }
+  return missed.sort((a, b) => a.startMs - b.startMs);
+}

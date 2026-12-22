@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lyricstage_mobile/screens/add_song_sheet.dart';
 import 'package:lyricstage_mobile/services/library_repo.dart';
+import 'package:lyricstage_mobile/services/lyric_parser.dart';
 import 'package:lyricstage_mobile/services/sync_manager.dart';
 
 /// Regression suite for "I don't see any way to add a song".
@@ -17,13 +18,14 @@ void main() {
     sync = SyncManager(repo);
   });
 
-  Widget harness() => MaterialApp(
+  Widget harness({ValueNotifier<String?>? incomingShare}) => MaterialApp(
         home: Scaffold(
           body: SingleChildScrollView(
             child: AddSongSheet(
               repo: repo,
               sync: sync,
               embedded: true,
+              incomingShare: incomingShare,
               onImported: (_) {},
             ),
           ),
@@ -69,6 +71,56 @@ void main() {
     await tester.pumpWidget(harness());
     await tester.pumpAndSettle();
     expect(find.byType(AddSongSheet), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  test('detectSongLink extracts YouTube and Suno URLs from wrapped share text',
+      () {
+    final yt1 = detectSongLink('https://youtu.be/dQw4w9WgXcQ?si=abc123');
+    expect(yt1?.kind, 'youtube');
+    expect(yt1?.url, 'https://youtu.be/dQw4w9WgXcQ?si=abc123');
+
+    final yt2 = detectSongLink(
+      'Check out this song! https://music.youtube.com/watch?v=dQw4w9WgXcQ&si=xyz.',
+    );
+    expect(yt2?.kind, 'youtube');
+    expect(yt2?.url, 'https://music.youtube.com/watch?v=dQw4w9WgXcQ&si=xyz');
+
+    final yt3 = detectSongLink(
+      'Cool Song Title\nhttps://www.youtube.com/shorts/abc123XYZ?feature=share',
+    );
+    expect(yt3?.kind, 'youtube');
+    expect(
+        yt3?.url, 'https://www.youtube.com/shorts/abc123XYZ?feature=share');
+
+    final suno = detectSongLink('My AI track (https://suno.com/song/1234-5678)');
+    expect(suno?.kind, 'suno');
+    expect(suno?.url, 'https://suno.com/song/1234-5678');
+  });
+
+  testWidgets(
+      'incomingShare switches to YouTube tab on both initial and live shares',
+      (tester) async {
+    final share = ValueNotifier<String?>(
+      'Amazing Track https://youtu.be/firstVideo1?si=111',
+    );
+    addTearDown(share.dispose);
+
+    await tester.pumpWidget(harness(incomingShare: share));
+    await tester.pumpAndSettle();
+
+    expect(find.text('https://youtu.be/firstVideo1?si=111'), findsOneWidget);
+    expect(share.value, isNull);
+
+    // Live share while app is already open
+    share.value = 'https://www.youtube.com/watch?v=secondVideo2';
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text('https://www.youtube.com/watch?v=secondVideo2'),
+      findsOneWidget,
+    );
+    expect(share.value, isNull);
     expect(tester.takeException(), isNull);
   });
 }

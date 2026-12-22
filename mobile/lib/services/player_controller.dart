@@ -131,6 +131,7 @@ class PlayerController extends ChangeNotifier {
     if (s == null) return;
     s.onPlayRequested = _resume;
     s.onPauseRequested = _pause;
+    s.onTogglePlayRequested = togglePlay;
     s.onNextRequested = () => playNext();
     s.onPreviousRequested = () => playPrevious();
     s.onSeekRequested = (sec) => seekTo(sec);
@@ -147,6 +148,29 @@ class PlayerController extends ChangeNotifier {
   Future<void> _pause() async {
     if (!isPlaying) return;
     await togglePlay();
+  }
+
+  void _publishNowPlayingMeta(SongRecord song) {
+    final s = session;
+    if (s == null) return;
+    final localCov = repo.getCoverFile(song);
+    final artUri = localCov != null
+        ? Uri.file(localCov.path)
+        : (song.bestRemoteCover.startsWith('https://')
+            ? Uri.tryParse(song.bestRemoteCover)
+            : null);
+    s.nowPlaying(
+      MediaItem(
+        id: song.id,
+        title: song.title,
+        artist: song.artist.isNotEmpty ? song.artist : song.source.toUpperCase(),
+        album: song.palette.label,
+        duration: song.durationSec > 0
+            ? Duration(milliseconds: (song.durationSec * 1000).round())
+            : null,
+        artUri: artUri,
+      ),
+    );
   }
 
   void _publishSessionState() {
@@ -615,6 +639,7 @@ class PlayerController extends ChangeNotifier {
       currentSec = savedSec.clamp(0.0, maxD);
       _lastSavedSongId = song.id;
       _lastSavedPosSec = currentSec;
+      _publishNowPlayingMeta(song);
       notifyListeners();
       return true;
     } catch (_) {
@@ -687,9 +712,13 @@ class PlayerController extends ChangeNotifier {
       loopA = null;
       loopB = null;
     }
-    // Stop previous engine cleanly
+    // Pause previous engine cleanly WITHOUT calling `_audio.stop()` —
+    // `just_audio.stop()` transitions to `ProcessingState.idle`, which causes
+    // `audio_service` to deactivate the MediaSession & kill AOD controls.
     await ytBridge.pause?.call();
-    await _audio.stop();
+    if (_audio.playing) {
+      await _audio.pause();
+    }
     isPlaying = false;
     _isBpmTimer = false;
     _viewedSongId = song.id;
@@ -701,6 +730,12 @@ class PlayerController extends ChangeNotifier {
     durationSec = song.durationSec;
     _ytLastSec = clampedStart;
     _ytLastPoll = DateTime.now();
+    _publishNowPlayingMeta(song);
+    session?.pushState(
+      playing: false,
+      position: Duration(milliseconds: (clampedStart * 1000).round()),
+      processingState: AudioProcessingState.loading,
+    );
     unawaited(persistPlaybackState(force: true));
     notifyListeners();
 
@@ -780,26 +815,9 @@ class PlayerController extends ChangeNotifier {
 
     if (file != null) {
       try {
-        final localCov = repo.getCoverFile(song);
-        final artUri = localCov != null
-            ? Uri.file(localCov.path)
-            : (song.bestRemoteCover.startsWith('https://')
-                ? Uri.tryParse(song.bestRemoteCover)
-                : null);
         final source = AudioSource.file(file.path);
-        // Publish the now-playing card to the lock screen / notification.
-        session?.nowPlaying(
-          MediaItem(
-            id: song.id,
-            title: song.title,
-            artist: song.artist.isNotEmpty ? song.artist : song.source.toUpperCase(),
-            album: song.palette.label,
-            duration: song.durationSec > 0
-                ? Duration(milliseconds: (song.durationSec * 1000).round())
-                : null,
-            artUri: artUri,
-          ),
-        );
+        // Publish the now-playing card to the lock screen / notification / AOD.
+        _publishNowPlayingMeta(song);
         await _audio.setAudioSource(source);
         await _audio.setVolume(muted ? 0 : volume);
         await _audio.setSpeed(playbackRate);

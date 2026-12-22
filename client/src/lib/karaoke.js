@@ -557,8 +557,27 @@ export function findActiveCueIndex(cues, nowMs) {
     return { activeIdx: candidate, nextIdx: candidate + 1 < cues.length ? candidate + 1 : -1 };
   }
 
-  // Between cues (intro or instrumental interlude)
+  // Smooth handoff & micro-breath bridge between consecutive lines:
+  // - 65ms lookahead right before next line starts so the first syllable lights up right on beat
+  // - Hold previous line across tiny <= 420ms breath gaps so karaoke doesn't flicker dim between lines
   const nextIdx = candidate + 1 < cues.length ? candidate + 1 : -1;
+  if (nextIdx >= 0) {
+    const nextStart = cues[nextIdx].startMs;
+    if (nextStart - nowMs <= 65 && nextStart - nowMs >= 0) {
+      return {
+        activeIdx: nextIdx,
+        nextIdx: nextIdx + 1 < cues.length ? nextIdx + 1 : -1,
+      };
+    }
+    if (candidate >= 0) {
+      const gapMs = nextStart - cues[candidate].endMs;
+      if (gapMs > 0 && gapMs <= 420) {
+        return { activeIdx: candidate, nextIdx };
+      }
+    }
+  }
+
+  // Between cues (intro or genuine instrumental interlude)
   return { activeIdx: -1, nextIdx, prevIdx: candidate };
 }
 
@@ -573,6 +592,17 @@ export function resolveTrackText(song, cue, trackKey) {
 }
 
 const MEANINGFUL_CUE_RE = /[\p{L}\p{N}]/u;
+const NON_LATIN_SCRIPT_CHECKS = {
+  ar: /[\u0600-\u06FF]/,
+  he: /[\u0590-\u05FF]/,
+  fa: /[\u0600-\u06FF]/,
+  ur: /[\u0600-\u06FF]/,
+  ru: /[\u0400-\u04FF]/,
+  ja: /[\u3040-\u30FF\u4E00-\u9FFF]/,
+  ko: /[\uAC00-\uD7AF\u1100-\u11FF]/,
+  hi: /[\u0900-\u097F]/,
+  zh: /[\u4E00-\u9FFF]/,
+};
 
 export function isTrackCached(song, trackKey) {
   if (!song || !trackKey || trackKey === 'original' || trackKey === 'none') return true;
@@ -584,11 +614,24 @@ export function isTrackCached(song, trackKey) {
     return Object.values(map).some((v) => typeof v === 'string' && v.trim().length > 0);
   }
   let filled = 0;
+  let scriptHits = 0;
+  const langBase = trackKey.startsWith('lang:')
+    ? trackKey.slice(5).toLowerCase().split(/[-_]/)[0]
+    : '';
+  const scriptRe = NON_LATIN_SCRIPT_CHECKS[langBase] || null;
+
   for (const c of meaningful) {
     const val = map[c.id] ?? map[String(c.id)];
-    if (typeof val === 'string' && val.trim().length > 0) filled++;
+    if (typeof val === 'string' && val.trim().length > 0) {
+      filled++;
+      if (scriptRe && scriptRe.test(val)) scriptHits++;
+    }
   }
-  return filled >= Math.max(1, Math.ceil(meaningful.length * 0.7));
+  if (filled < Math.max(1, Math.ceil(meaningful.length * 0.7))) return false;
+  if (scriptRe && meaningful.length >= 3 && scriptHits < Math.max(1, Math.ceil(filled * 0.25))) {
+    return false;
+  }
+  return true;
 }
 
 export function formatTime(sec) {

@@ -22,6 +22,7 @@ import {
   Youtube,
   Link2,
   FileText,
+  Zap,
 } from 'lucide-react';
 import { api } from './lib/api.js';
 import { analyzeAudioUrlCadence, buildSongCadenceMap } from './lib/audio-cadence.js';
@@ -337,8 +338,7 @@ export default function App() {
           }
         }
         if (hasAudio && audioRef.current) {
-          reactiveRef.current.attach(audioRef.current);
-          reactiveRef.current.resume();
+          attachAudioEngineIfNeeded(audioRef.current);
           audioRef.current.play().catch((err) => showToast(err.message, 'error'));
         } else if (isYt && ytRef.current) {
           ytRef.current.play();
@@ -644,9 +644,65 @@ export default function App() {
   }, [applyUpdatedSong, refreshLibrary, showToast]);
 
   // Sample cover-art colors when song cover changes
+  const lowEndMode = Boolean(settings?.lowEndMode);
+  const lowEndModeRef = useRef(lowEndMode);
+  lowEndModeRef.current = lowEndMode;
+
+  const attachAudioEngineIfNeeded = useCallback(
+    (el) => {
+      if (!el) return;
+      const needsDsp =
+        !lowEndModeRef.current ||
+        reactiveRef.current.hasActiveDsp() ||
+        crossfadeSec > 0;
+      if (!needsDsp) return;
+      reactiveRef.current.attach(el);
+      reactiveRef.current.resume();
+    },
+    [crossfadeSec]
+  );
+
+  // Apply Low-End PC Mode body class & Electron background-throttling IPC (zero effect when OFF)
+  useEffect(() => {
+    document.body.classList.toggle('low-end-mode', lowEndMode);
+    window.lyricStageDesktop?.setLowEndMode?.(lowEndMode);
+    return () => {
+      document.body.classList.remove('low-end-mode');
+    };
+  }, [lowEndMode]);
+
+  // Keep React state in sync if the user toggles Low-End Mode from the Electron System Tray
+  useEffect(() => {
+    const onTrayToggle = (ev) => {
+      const next = Boolean(ev?.detail);
+      setSettings((prev) => (prev ? { ...prev, lowEndMode: next } : prev));
+    };
+    window.addEventListener('lyricstage:low-end-mode', onTrayToggle);
+    return () => window.removeEventListener('lyricstage:low-end-mode', onTrayToggle);
+  }, []);
+
+  const toggleLowEndMode = useCallback(async () => {
+    const next = !lowEndModeRef.current;
+    setSettings((prev) => (prev ? { ...prev, lowEndMode: next } : prev));
+    try {
+      const updated = await api.saveSettings({ lowEndMode: next });
+      setSettings(updated);
+      showToast(
+        next
+          ? 'Low-End PC Mode ON — compact UI, zero canvas/blur/background overhead!'
+          : 'Low-End PC Mode OFF — full studio visuals restored.',
+        'good',
+        3200
+      );
+    } catch (err) {
+      showToast(err?.message || 'Could not save Low-End Mode setting.', 'error');
+    }
+  }, [showToast]);
+
+  // Extract album cover colors for mood palette blending (skipped in Low-End PC Mode)
   useEffect(() => {
     let active = true;
-    if (!activeSong?.coverUrl) {
+    if (lowEndMode || !activeSong?.coverUrl) {
       setCoverColors(null);
       return;
     }
@@ -656,7 +712,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [activeSong?.coverUrl]);
+  }, [activeSong?.coverUrl, lowEndMode]);
 
   const effectiveMood = useMemo(() => {
     const base = activeSong?.mood || FALLBACK_MOOD;
@@ -819,22 +875,42 @@ export default function App() {
   useEffect(() => {
     // Disable Mid/Side vocal remover automatically when playing isolated AI stems
     reactiveRef.current.setVocalRemoval(stemMode === 'original' ? vocalRemoval : 0);
+    if (audioRef.current && reactiveRef.current.hasActiveDsp()) {
+      reactiveRef.current.attach(audioRef.current);
+      reactiveRef.current.resume();
+    }
   }, [vocalRemoval, stemMode]);
 
   useEffect(() => {
     reactiveRef.current.setEqGains(eqGains);
+    if (audioRef.current && reactiveRef.current.hasActiveDsp()) {
+      reactiveRef.current.attach(audioRef.current);
+      reactiveRef.current.resume();
+    }
   }, [eqGains]);
 
   useEffect(() => {
     reactiveRef.current.setReverbMix(reverbMix);
+    if (audioRef.current && reactiveRef.current.hasActiveDsp()) {
+      reactiveRef.current.attach(audioRef.current);
+      reactiveRef.current.resume();
+    }
   }, [reverbMix]);
 
   useEffect(() => {
     reactiveRef.current.setStereoWidth(stereoWidth);
+    if (audioRef.current && reactiveRef.current.hasActiveDsp()) {
+      reactiveRef.current.attach(audioRef.current);
+      reactiveRef.current.resume();
+    }
   }, [stereoWidth]);
 
   useEffect(() => {
     reactiveRef.current.setLoudnessNorm(loudnessNorm);
+    if (audioRef.current && reactiveRef.current.hasActiveDsp()) {
+      reactiveRef.current.attach(audioRef.current);
+      reactiveRef.current.resume();
+    }
   }, [loudnessNorm]);
 
   // Playback source flags (YouTube uses downloaded audio-only + cover photo through <audio> & DSP!)
@@ -856,8 +932,7 @@ export default function App() {
       if (el.readyState >= 2) {
         pendingAutoPlayRef.current = null;
         if (req.startSec > 0) el.currentTime = req.startSec;
-        reactiveRef.current.attach(el);
-        reactiveRef.current.resume();
+        attachAudioEngineIfNeeded(el);
         el.play().catch((err) => showToast(err.message, 'error'));
       }
       // Otherwise handled inside <audio onCanPlay /> when the new src finishes loading
@@ -881,9 +956,10 @@ export default function App() {
 
   // Automatically compute real-audio vocal cadence curves in background (~100ms, 100% offline)
   // so line-only tracks adapt speed to real vocal phrasing, fast bursts & trailing silence!
+  // Skipped in Low-End PC Mode to avoid full-MP3 Float32 PCM decoding RAM/CPU spikes.
   useEffect(() => {
     const s = activeSong;
-    if (!s?.id || !s.audioUrl || !Array.isArray(s.cues) || s.cues.length === 0) {
+    if (lowEndMode || !s?.id || !s.audioUrl || !Array.isArray(s.cues) || s.cues.length === 0) {
       setAudioCadenceMap(null);
       return undefined;
     }
@@ -897,7 +973,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeSong?.id, activeSong?.audioUrl, activeSong?.audioFile, activeSong?.cues, activeSong?.bpm]);
+  }, [lowEndMode, activeSong?.id, activeSong?.audioUrl, activeSong?.audioFile, activeSong?.cues, activeSong?.bpm]);
 
   // Compute lyric clock in ms for the playing deck (incorporating its live sync offset!)
   const deckNowMs = Math.max(0, currentSec * 1000 - (deckSong?.syncOffsetMs || 0));
@@ -910,8 +986,70 @@ export default function App() {
   const deckActiveCue = deckActiveIdx >= 0 ? deckSong?.cues?.[deckActiveIdx] : null;
   const currentIntensity = deckActiveCue?.intensity || 'normal';
 
-  // Master 60fps loop: advances time smoothly & feeds live FFT energy into Canvas stage + visualizer
+  // Master clock loop:
+  // - Normal mode: full 60fps loop with smooth interpolation & live FFT metrics for Canvas/Visualizer
+  // - Low-End PC Mode: ZERO ticks when paused or hidden/in tray; lightweight ~12fps interval when playing & visible
   useEffect(() => {
+    if (lowEndMode) {
+      if (!isPlaying) return undefined;
+      let timerId = 0;
+
+      const stepLite = () => {
+        if (document.hidden) return;
+        const perfNow = performance.now();
+        if (hasPlayingHtmlAudio && audioRef.current) {
+          let tSec = audioRef.current.currentTime || 0;
+          if (loopA !== null && loopB !== null && loopB > loopA + 0.3 && tSec >= loopB) {
+            audioRef.current.currentTime = loopA;
+            if (guideVocalsRef.current && hasGuideVocalsActive) {
+              try {
+                guideVocalsRef.current.currentTime = loopA;
+              } catch {}
+            }
+            tSec = loopA;
+          }
+          setCurrentSec(tSec);
+        } else if (isPlayingBpmOnly) {
+          const dt = bpmClockRef.current.lastPerf
+            ? Math.min(0.25, (perfNow - bpmClockRef.current.lastPerf) / 1000)
+            : 0;
+          bpmClockRef.current.lastPerf = perfNow;
+          const maxDur = Math.max(10, durationSec || deckSong?.durationSec || 120);
+          let nextT = bpmClockRef.current.sec + dt * playbackRate;
+          if (loopA !== null && loopB !== null && loopB > loopA + 0.3 && nextT >= loopB) {
+            nextT = loopA;
+          }
+          if (nextT >= maxDur) {
+            bpmClockRef.current.sec = maxDur;
+            setCurrentSec(maxDur);
+            setIsPlaying(false);
+          } else {
+            bpmClockRef.current.sec = nextT;
+            setCurrentSec(nextT);
+          }
+        }
+      };
+
+      const startOrPauseTimer = () => {
+        if (timerId) {
+          clearInterval(timerId);
+          timerId = 0;
+        }
+        if (!document.hidden) {
+          bpmClockRef.current.lastPerf = performance.now();
+          stepLite();
+          timerId = window.setInterval(stepLite, 85);
+        }
+      };
+
+      startOrPauseTimer();
+      document.addEventListener('visibilitychange', startOrPauseTimer);
+      return () => {
+        if (timerId) clearInterval(timerId);
+        document.removeEventListener('visibilitychange', startOrPauseTimer);
+      };
+    }
+
     let rafId = 0;
     const tick = (perfNow) => {
       let tSec = currentSec;
@@ -1025,7 +1163,7 @@ export default function App() {
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [hasPlayingHtmlAudio, isPlayingYouTube, isPlayingBpmOnly, isPlaying, playbackRate, pitchSemitones, durationSec, deckSong?.id, deckSong?.bpm, deckSong?.durationSec, currentIntensity, loopA, loopB, crossfadeSec, hasGuideVocalsActive]);
+  }, [lowEndMode, hasPlayingHtmlAudio, isPlayingYouTube, isPlayingBpmOnly, isPlaying, playbackRate, pitchSemitones, durationSec, deckSong?.id, deckSong?.bpm, deckSong?.durationSec, currentIntensity, loopA, loopB, crossfadeSec, hasGuideVocalsActive]);
 
   // Keep single persistent YouTube player aligned pixel-perfectly to .cinema-video-box
   // (or parked off-screen when browsing another track so audio keeps playing without iframe reload!)
@@ -1135,8 +1273,7 @@ export default function App() {
   const togglePlay = useCallback(() => {
     if (!deckSong) return;
     if (hasPlayingHtmlAudio && audioRef.current) {
-      reactiveRef.current.attach(audioRef.current);
-      reactiveRef.current.resume();
+      attachAudioEngineIfNeeded(audioRef.current);
       if (audioRef.current.paused) {
         audioRef.current.play().catch((err) => showToast(err.message, 'error'));
       } else {
@@ -1189,8 +1326,7 @@ export default function App() {
       seekToSec(targetSec);
       if (!isPlaying) {
         if (hasPlayingHtmlAudio && audioRef.current) {
-          reactiveRef.current.attach(audioRef.current);
-          reactiveRef.current.resume();
+          attachAudioEngineIfNeeded(audioRef.current);
           audioRef.current.play().catch(() => {});
         } else if (isPlayingYouTube && ytRef.current) {
           ytRef.current.play();
@@ -1693,11 +1829,13 @@ export default function App() {
         const { song: updated, meta } = await api.syncSong(targetSong.id, forceAi ? { forceAi: true } : {});
         applyUpdatedSong(updated);
         await refreshLibrary();
+        const gapNote =
+          meta?.recoveredGapLines > 0 ? ` (+${meta.recoveredGapLines} missed lines recovered)` : '';
         const label = meta?.fromYouTubeCaptions
           ? `Loaded ${meta.cueCount || updated.cues?.length || 0} YouTube subtitle lines (no AI needed)!`
           : meta?.timingSource === 'ai-word'
-            ? `Word-synced (${Math.round((meta.confidence || 0) * 100)}% match via ${meta.modelUsed})!`
-            : `Audio-synced via ${meta?.modelUsed || 'Gemini'} + vocal cadence!`;
+            ? `Word-synced (${Math.round((meta.confidence || 0) * 100)}% match via ${meta.modelUsed})${gapNote}!`
+            : `Audio-synced via ${meta?.modelUsed || 'Gemini'} + vocal cadence${gapNote}!`;
         showToast(label, 'good', 4200);
       } catch (err) {
         if (err?.code === 'NO_KEY') setSettingsOpen(true);
@@ -2515,8 +2653,7 @@ export default function App() {
             }
             setCurrentSec(sw.sec);
             if (sw.wasPlaying) {
-              reactiveRef.current.attach(e.currentTarget);
-              reactiveRef.current.resume();
+              attachAudioEngineIfNeeded(e.currentTarget);
               e.currentTarget.play().catch(() => {});
             }
             return;
@@ -2525,8 +2662,7 @@ export default function App() {
           if (req && deckSong && req.songId === deckSong.id) {
             pendingAutoPlayRef.current = null;
             if (req.startSec > 0) e.currentTarget.currentTime = req.startSec;
-            reactiveRef.current.attach(e.currentTarget);
-            reactiveRef.current.resume();
+            attachAudioEngineIfNeeded(e.currentTarget);
             e.currentTarget.play().catch((err) => showToast(err.message, 'error'));
           }
         }}
@@ -2589,6 +2725,7 @@ export default function App() {
         metricsRef={metricsRef}
         sectionIntensity={currentIntensity}
         reducedMotion={Boolean(settings?.reducedMotion)}
+        lowEndMode={lowEndMode}
       />
 
       {/* Top Glass Header Bar */}
@@ -2874,6 +3011,19 @@ export default function App() {
 
           <button
             type="button"
+            className={`icon-btn ${lowEndMode ? 'is-active low-end-toggle-on' : ''}`}
+            onClick={toggleLowEndMode}
+            title={
+              lowEndMode
+                ? 'Low-End PC Mode is ON (Ultra-Light) — click to restore full studio visuals'
+                : 'Enable Low-End PC Mode (Ultra-Light, zero lag on low-spec laptops)'
+            }
+          >
+            <Zap size={16} />
+          </button>
+
+          <button
+            type="button"
             className="icon-btn"
             onClick={() => setTvCastOpen(true)}
             title="Party / TV Cast Mode (Full-Screen LAN Lyric Stage)"
@@ -2998,6 +3148,7 @@ export default function App() {
               ytOverlayHost={isPlayingYouTube && isViewingPlaying ? ytOverlayHost : null}
               busyAction={busyAction}
               tapSync={tapSync}
+              lowEndMode={lowEndMode}
               onPlayThisSong={() => playSongById(activeSong.id)}
               onSeekMs={handleStageSeekMs}
               onRunAiSync={() => runAiSync(activeSong)}

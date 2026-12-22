@@ -13,6 +13,7 @@ let serverHandle = null;
 let isQuitting = false;
 let allowWindowCloseQuit = false;
 let readyUpdateMeta = null;
+let lowEndModeActive = false;
 
 // Ensure single desktop instance
 const gotLock = app.requestSingleInstanceLock();
@@ -260,6 +261,20 @@ ipcMain.handle('desktop:open-data-dir', () => {
   return shell.openPath(resolveDataDir());
 });
 
+ipcMain.handle('desktop:set-low-end-mode', (_ev, enabled) => {
+  lowEndModeActive = Boolean(enabled);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.webContents.setBackgroundThrottling(lowEndModeActive);
+      mainWindow.setMinimumSize(lowEndModeActive ? 640 : 960, lowEndModeActive ? 440 : 620);
+    } catch {
+      // ignore
+    }
+  }
+  refreshTrayMenu();
+  return { ok: true, lowEndMode: lowEndModeActive };
+});
+
 function sendDeckCommand(command) {
   fetch(`${APP_URL}/api/remote/command`, {
     method: 'POST',
@@ -306,6 +321,34 @@ function refreshTrayMenu() {
     {
       label: 'Next Track',
       click: () => sendDeckCommand('next'),
+    },
+    { type: 'separator' },
+    {
+      label: lowEndModeActive ? 'Low-End PC Mode: ON (Ultra-Light)' : 'Low-End PC Mode: OFF',
+      click: () => {
+        const next = !lowEndModeActive;
+        lowEndModeActive = next;
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          try {
+            mainWindow.webContents.setBackgroundThrottling(next);
+            mainWindow.setMinimumSize(next ? 640 : 960, next ? 440 : 620);
+          } catch {}
+        }
+        fetch(`${APP_URL}/api/settings`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ lowEndMode: next }),
+        })
+          .then(() => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.executeJavaScript(
+                `window.dispatchEvent(new CustomEvent('lyricstage:low-end-mode', { detail: ${JSON.stringify(next)} }));`
+              ).catch(() => {});
+            }
+          })
+          .catch(() => {});
+        refreshTrayMenu();
+      },
     },
     { type: 'separator' },
     {

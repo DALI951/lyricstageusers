@@ -15,9 +15,14 @@ export function normalizeWordToken(word) {
   return String(word || '')
     .normalize('NFKD')
     .replace(DIACRITICS_RE, '')
+    .replace(/\u0640/g, '') // Arabic tatweel elongation
+    .replace(/[أإآٱ]/g, 'ا') // Arabic alef variants -> bare alef
+    .replace(/ة/g, 'ه') // Arabic taa marbuta -> haa for STT matching
+    .replace(/ى/g, 'ي') // Arabic alef maqsura -> yaa
     .toLowerCase()
     .replace(/['’`]/g, '')
-    .replace(/[^\p{L}\p{N}]/gu, '');
+    .replace(/[^\p{L}\p{N}]/gu, '')
+    .replace(/(.)\1{2,}/gu, '$1$1'); // Collapse sung elongations ("loooove" -> "loove")
 }
 
 export function tokenizeDisplayWords(lineText) {
@@ -237,6 +242,7 @@ export function alignCuesToTranscriptWords(cues, transcriptWords, durationSec = 
   }
 
   const trustGuideWindows = Boolean(options?.trustGuideWindows);
+  const vocalEnvelope = options?.vocalEnvelope || null;
   const refWords = [];
   const cueTokenRanges = [];
   for (let cIdx = 0; cIdx < cues.length; cIdx++) {
@@ -423,15 +429,48 @@ export function alignCuesToTranscriptWords(cues, transcriptWords, durationSec = 
     let totalW = 0;
     for (let k = leftIdx + 1; k < rightIdx; k++) totalW += refWords[k].weight;
 
-    // If there is a big instrumental gap (> 6s) and only 1-3 unmatched words,
-    // place them cleanly right before the next cue or right after the previous cue!
+    // If there is a big instrumental gap (> 5s) with unmatched words,
+    // use the real-audio vocal envelope (when available) to anchor them to the active vocal window
+    // instead of stretching words across a 20-second silent instrumental solo!
     const naturalMs = totalW * msPerWeight * 1.15;
     let cursor = gapStart;
     let allocMs = gapMs;
-    if (gapMs > 6000 && gapMs > naturalMs * 2.4) {
-      const sameCueAsLeft = refWords[leftIdx + 1].cueIdx === refWords[leftIdx].cueIdx;
-      allocMs = Math.round(naturalMs);
-      cursor = sameCueAsLeft ? gapStart : Math.max(gapStart, gapEnd - allocMs);
+    if (gapMs > 5000 && gapMs > naturalMs * 1.8) {
+      let anchoredByAudio = false;
+      if (vocalEnvelope && vocalEnvelope.vocal && vocalEnvelope.hopMs > 0) {
+        const innerStartMs = gapStart + 260;
+        const innerEndMs = gapEnd - 260;
+        const f0 = Math.max(0, Math.ceil(innerStartMs / vocalEnvelope.hopMs));
+        const f1 = Math.min(vocalEnvelope.nFrames - 1, Math.floor(innerEndMs / vocalEnvelope.hopMs));
+        if (f1 - f0 >= 25) {
+          const thresh = Math.max(
+            0.008,
+            vocalEnvelope.globalP15 + 0.3 * Math.max(1e-4, vocalEnvelope.globalP85 - vocalEnvelope.globalP15)
+          );
+          let firstVocal = -1;
+          let lastVocal = -1;
+          for (let f = f0; f <= f1; f++) {
+            if (vocalEnvelope.vocal[f] >= thresh) {
+              if (firstVocal === -1) firstVocal = f;
+              lastVocal = f;
+            }
+          }
+          if (firstVocal >= 0 && lastVocal > firstVocal + 10) {
+            const vStart = Math.max(gapStart, firstVocal * vocalEnvelope.hopMs);
+            const vEnd = Math.min(gapEnd, (lastVocal + 1) * vocalEnvelope.hopMs);
+            if (vEnd - vStart >= Math.min(naturalMs * 0.45, 900)) {
+              cursor = vStart;
+              allocMs = vEnd - vStart;
+              anchoredByAudio = true;
+            }
+          }
+        }
+      }
+      if (!anchoredByAudio && gapMs > 6000 && gapMs > naturalMs * 2.4) {
+        const sameCueAsLeft = refWords[leftIdx + 1].cueIdx === refWords[leftIdx].cueIdx;
+        allocMs = Math.round(naturalMs);
+        cursor = sameCueAsLeft ? gapStart : Math.max(gapStart, gapEnd - allocMs);
+      }
     }
 
     for (let k = leftIdx + 1; k < rightIdx; k++) {

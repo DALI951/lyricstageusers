@@ -321,19 +321,28 @@ ParsedLyricBlock parseLyricBlock(
   );
 }
 
-/// Detects a Suno / YouTube link inside any pasted text so the Add Song sheet
+/// Detects a Suno / YouTube link inside any pasted or Android-shared text
+/// (even when preceded by a video title or message) so the Add Song sheet
 /// can jump to the right tab automatically (PC `handleSmartChange` parity).
 ({String kind, String url})? detectSongLink(String value) {
   final trimmed = value.trim();
   if (trimmed.isEmpty) return null;
-  final firstLine = trimmed.split(RegExp(r'\s+')).first;
   final suno = RegExp(
-      r'^https?://(?:www\.|app\.)?suno\.(?:com|ai)/',
+      r'https?://(?:www\.|app\.)?suno\.(?:com|ai)/\S+',
       caseSensitive: false);
   final youtube = RegExp(
-      r'^https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/',
+      r'https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/\S+',
       caseSensitive: false);
-  if (suno.hasMatch(firstLine)) return (kind: 'suno', url: firstLine);
-  if (youtube.hasMatch(firstLine)) return (kind: 'youtube', url: firstLine);
+  String cleanUrl(String raw) =>
+      raw.replaceFirst(RegExp(r'''[)\]>.,;:"']+$'''), '');
+
+  final sunoMatch = suno.firstMatch(trimmed);
+  if (sunoMatch != null) {
+    return (kind: 'suno', url: cleanUrl(sunoMatch.group(0)!));
+  }
+  final ytMatch = youtube.firstMatch(trimmed);
+  if (ytMatch != null) {
+    return (kind: 'youtube', url: cleanUrl(ytMatch.group(0)!));
+  }
   return null;
 }

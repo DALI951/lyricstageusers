@@ -67,6 +67,7 @@ export default function MoodStageCanvas({
   metricsRef,
   sectionIntensity = 'normal',
   reducedMotion = false,
+  lowEndMode = false,
 }) {
   const canvasRef = useRef(null);
   const moodRef = useRef(mood);
@@ -76,6 +77,7 @@ export default function MoodStageCanvas({
   intensityRef.current = sectionIntensity;
 
   useEffect(() => {
+    if (lowEndMode) return undefined;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -298,7 +300,20 @@ export default function MoodStageCanvas({
       cancelAnimationFrame(rafId);
       window.removeEventListener('resize', resize);
     };
-  }, [metricsRef, reducedMotion]);
+  }, [metricsRef, reducedMotion, lowEndMode]);
+
+  if (lowEndMode) {
+    const pal = mood?.palette || {};
+    return (
+      <div
+        className="stage-bg stage-bg-lite"
+        aria-hidden="true"
+        style={{
+          background: `linear-gradient(160deg, ${pal.bgMid || '#1c1024'} 0%, ${pal.bgDeep || '#0d0710'} 100%)`,
+        }}
+      />
+    );
+  }
 
   const grainOpacity = mood?.stage?.tapeGrain ?? 0.04;
   const scanlineOpacity = mood?.stage?.scanlines ?? 0;

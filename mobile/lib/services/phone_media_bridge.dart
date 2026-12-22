@@ -60,6 +60,7 @@ class PhoneMediaBridge {
   static const String _ignoredPrefKey = 'ls_scan_ignored_v1';
   static const String _importedPrefKey = 'ls_scan_imported_v1';
   static void Function(String text)? _sharedTextHandler;
+  static String? _bufferedSharedText;
   static final Set<void Function(Map<String, dynamic> state)> _updateStateListeners = {};
   static bool _channelHandlerBound = false;
 
@@ -69,9 +70,15 @@ class PhoneMediaBridge {
     _ch.setMethodCallHandler((call) async {
       if (call.method == 'onSharedText') {
         final text = (call.arguments ?? '').toString().trim();
-        if (text.isNotEmpty) {
-          _sharedTextHandler?.call(text);
+        if (text.isEmpty) return false;
+        final handler = _sharedTextHandler;
+        if (handler != null) {
+          handler(text);
+          return true;
         }
+        // Buffer until HomeScreen mounts and registers its listener.
+        _bufferedSharedText = text;
+        return true;
       } else if (call.method == 'onUpdateDownloadState') {
         if (call.arguments is Map) {
           final map = Map<String, dynamic>.from(call.arguments as Map);
@@ -80,6 +87,7 @@ class PhoneMediaBridge {
           }
         }
       }
+      return null;
     });
   }
 
@@ -88,6 +96,11 @@ class PhoneMediaBridge {
   static void setSharedTextListener(void Function(String text)? onSharedText) {
     _sharedTextHandler = onSharedText;
     _ensureChannelHandler();
+    if (onSharedText != null && _bufferedSharedText != null) {
+      final pending = _bufferedSharedText!;
+      _bufferedSharedText = null;
+      onSharedText(pending);
+    }
   }
 
   /// Registers a listener for live background APK update download progress / ready events.
@@ -104,8 +117,13 @@ class PhoneMediaBridge {
     _updateStateListeners.remove(onState);
   }
 
-  /// Returns and clears any Android Share-Sheet text that launched the app.
+  /// Returns and clears any Android Share-Sheet text that launched or resumed the app.
   static Future<String?> consumeInitialSharedText() async {
+    final buffered = _bufferedSharedText?.trim() ?? '';
+    if (buffered.isNotEmpty) {
+      _bufferedSharedText = null;
+      return buffered;
+    }
     if (!Platform.isAndroid) return null;
     try {
       final text = await _ch.invokeMethod<String>('consumeInitialSharedText');

@@ -129,6 +129,7 @@ export default function KaraokeStage({
   onTogglePinCue = null,
   onCopyLyric = null,
   onOpenPosterWithPinned = null,
+  lowEndMode = false,
 }) {
   const listRef = useRef(null);
   const lineRefs = useRef(new Map());
@@ -213,9 +214,9 @@ export default function KaraokeStage({
 
     container.scrollTo({
       top: Math.max(0, desiredTop),
-      behavior: 'smooth',
+      behavior: lowEndMode ? 'auto' : 'smooth',
     });
-  }, [targetScrollIdx, viewMode, tapSync.active]);
+  }, [targetScrollIdx, viewMode, tapSync.active, lowEndMode]);
 
   // Reset scroll index & inline lyric search on song change
   useEffect(() => {
@@ -235,7 +236,7 @@ export default function KaraokeStage({
   const isYouTubeSource = song?.source === 'youtube' && Boolean(song?.youtubeId);
   // YouTube tracks now run in pure audio-only + cover-photo mode (no embedded video iframe)
   const isYouTube = false;
-  const isVinyl = Boolean(mood?.stage?.vinylSheen);
+  const isVinyl = !lowEndMode && Boolean(mood?.stage?.vinylSheen);
   const artShape = mood?.stage?.artShape || 'rounded';
   const coverSrc =
     song?.coverUrl || (song?.youtubeId ? `https://i.ytimg.com/vi/${song.youtubeId}/hqdefault.jpg` : '');
@@ -398,6 +399,7 @@ export default function KaraokeStage({
               metricsRef={metricsRef}
               height={isSubtitleMode ? 44 : 40}
               className="track-visualizer"
+              disabled={lowEndMode}
             />
 
             {!isSubtitleMode && (
