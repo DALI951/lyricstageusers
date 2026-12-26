@@ -149,6 +149,81 @@ class LyricCue {
       };
 }
 
+/// One timed musical note / chord phrase extracted directly from audio by Gemini AI.
+class NoteCue {
+  final int id;
+  final int startMs;
+  final int endMs;
+  final List<String> notes;
+  final String chord;
+  final String instrument;
+  final String section;
+  final String intensity;
+  final String motif;
+
+  const NoteCue({
+    required this.id,
+    required this.startMs,
+    required this.endMs,
+    this.notes = const [],
+    this.chord = '',
+    this.instrument = 'Melody',
+    this.section = '',
+    this.intensity = 'normal',
+    this.motif = '',
+  });
+
+  factory NoteCue.fromJson(Map<String, dynamic> j, [int fallbackId = 0]) {
+    final rawNotes = j['notes'];
+    final notes = <String>[];
+    if (rawNotes is List) {
+      for (final n in rawNotes) {
+        final s = (n is Map ? (n['pitch'] ?? n['note'] ?? '') : (n ?? ''))
+            .toString()
+            .trim();
+        if (s.isNotEmpty) notes.add(s);
+      }
+    } else if (rawNotes is String && rawNotes.trim().isNotEmpty) {
+      for (final p in rawNotes.split(RegExp(r'[\s,→>-]+'))) {
+        if (p.trim().isNotEmpty) notes.add(p.trim());
+      }
+    }
+    final s = ((j['startMs'] as num?) ??
+            (((j['start'] as num?) ?? 0) * 1000))
+        .round()
+        .clamp(0, 3600000);
+    final eRaw = ((j['endMs'] as num?) ??
+            (((j['end'] as num?) ?? ((s / 1000.0) + 2.8)) * 1000))
+        .round();
+    final e = eRaw > s + 300 ? eRaw : s + 2400;
+    return NoteCue(
+      id: (j['id'] is num) ? (j['id'] as num).toInt() : fallbackId,
+      startMs: s,
+      endMs: e,
+      notes: notes,
+      chord: (j['chord'] ?? '').toString().trim(),
+      instrument: (j['instrument'] ?? 'Melody').toString().trim().isNotEmpty
+          ? (j['instrument'] ?? 'Melody').toString().trim()
+          : 'Melody',
+      section: (j['section'] ?? '').toString().trim(),
+      intensity: (j['intensity'] ?? 'normal').toString().trim(),
+      motif: (j['motif'] ?? '').toString().trim(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'startMs': startMs,
+        'endMs': endMs,
+        'notes': notes,
+        'chord': chord,
+        'instrument': instrument,
+        'section': section,
+        'intensity': intensity,
+        'motif': motif,
+      };
+}
+
 class SongPalette {
   final Color bgDeep;
   final Color bgMid;
@@ -206,9 +281,17 @@ class SongRecord {
   final int? bpm;
   final String rawLyrics;
   final List<LyricCue> cues;
+  final List<NoteCue> noteCues;
+  final String musicalKey;
+  final bool isInstrumental;
+  final String notesModel;
+  final int? notesUpdatedAt;
   final Map<String, Map<String, String>> tracks; // english, phonetic, lang:xx
   final String sourceLanguage;
   final String timingSource;
+  final String lyricsEngineVersion;
+  final String lyricsOrigin;
+  final int? lyricsUpdatedAt;
   final double? syncConfidence;
   final String syncModel;
   final int syncOffsetMs;
@@ -241,9 +324,17 @@ class SongRecord {
     this.bpm,
     this.rawLyrics = '',
     this.cues = const [],
+    this.noteCues = const [],
+    this.musicalKey = '',
+    this.isInstrumental = false,
+    this.notesModel = '',
+    this.notesUpdatedAt,
     this.tracks = const {},
     this.sourceLanguage = 'auto',
     this.timingSource = 'none',
+    this.lyricsEngineVersion = '',
+    this.lyricsOrigin = '',
+    this.lyricsUpdatedAt,
     this.syncConfidence,
     this.syncModel = '',
     this.syncOffsetMs = 0,
@@ -295,11 +386,20 @@ class SongRecord {
     String? audioSource,
     bool? needsLanAudioTransfer,
     double? durationSec,
+    int? bpm,
     String? rawLyrics,
     List<LyricCue>? cues,
+    List<NoteCue>? noteCues,
+    String? musicalKey,
+    bool? isInstrumental,
+    String? notesModel,
+    int? notesUpdatedAt,
     Map<String, Map<String, String>>? tracks,
     String? sourceLanguage,
     String? timingSource,
+    String? lyricsEngineVersion,
+    String? lyricsOrigin,
+    int? lyricsUpdatedAt,
     double? syncConfidence,
     String? syncModel,
     int? syncOffsetMs,
@@ -329,12 +429,20 @@ class SongRecord {
       styleTags: styleTags ?? this.styleTags,
       displayTags: displayTags ?? this.displayTags,
       durationSec: durationSec ?? this.durationSec,
-      bpm: bpm,
+      bpm: bpm ?? this.bpm,
       rawLyrics: rawLyrics ?? this.rawLyrics,
       cues: cues ?? this.cues,
+      noteCues: noteCues ?? this.noteCues,
+      musicalKey: musicalKey ?? this.musicalKey,
+      isInstrumental: isInstrumental ?? this.isInstrumental,
+      notesModel: notesModel ?? this.notesModel,
+      notesUpdatedAt: notesUpdatedAt ?? this.notesUpdatedAt,
       tracks: tracks ?? this.tracks,
       sourceLanguage: sourceLanguage ?? this.sourceLanguage,
       timingSource: timingSource ?? this.timingSource,
+      lyricsEngineVersion: lyricsEngineVersion ?? this.lyricsEngineVersion,
+      lyricsOrigin: lyricsOrigin ?? this.lyricsOrigin,
+      lyricsUpdatedAt: lyricsUpdatedAt ?? this.lyricsUpdatedAt,
       syncConfidence: syncConfidence ?? this.syncConfidence,
       syncModel: syncModel ?? this.syncModel,
       syncOffsetMs: syncOffsetMs ?? this.syncOffsetMs,
@@ -356,6 +464,16 @@ class SongRecord {
         final item = rawCues[i];
         if (item is Map) {
           cues.add(LyricCue.fromJson(Map<String, dynamic>.from(item), i));
+        }
+      }
+    }
+    final rawNoteCues = j['noteCues'];
+    final noteCues = <NoteCue>[];
+    if (rawNoteCues is List) {
+      for (var i = 0; i < rawNoteCues.length; i++) {
+        final item = rawNoteCues[i];
+        if (item is Map) {
+          noteCues.add(NoteCue.fromJson(Map<String, dynamic>.from(item), i));
         }
       }
     }
@@ -413,9 +531,23 @@ class SongRecord {
       bpm: j['bpm'] is num ? (j['bpm'] as num).round() : null,
       rawLyrics: (j['rawLyrics'] ?? '').toString(),
       cues: cues,
+      noteCues: noteCues,
+      musicalKey: (j['musicalKey'] ?? '').toString(),
+      isInstrumental: j['isInstrumental'] == true,
+      notesModel: (j['notesModel'] ?? '').toString(),
+      notesUpdatedAt: j['notesUpdatedAt'] != null &&
+              toEpochMs(j['notesUpdatedAt']) > 0
+          ? toEpochMs(j['notesUpdatedAt'])
+          : null,
       tracks: tracks,
       sourceLanguage: (j['sourceLanguage'] ?? 'auto').toString(),
       timingSource: (j['timingSource'] ?? 'none').toString(),
+      lyricsEngineVersion: (j['lyricsEngineVersion'] ?? '').toString(),
+      lyricsOrigin: (j['lyricsOrigin'] ?? '').toString(),
+      lyricsUpdatedAt: j['lyricsUpdatedAt'] != null &&
+              toEpochMs(j['lyricsUpdatedAt']) > 0
+          ? toEpochMs(j['lyricsUpdatedAt'])
+          : null,
       syncConfidence: j['syncConfidence'] is num
           ? (j['syncConfidence'] as num).toDouble()
           : null,
@@ -458,9 +590,18 @@ class SongRecord {
         if (bpm != null) 'bpm': bpm,
         'rawLyrics': rawLyrics,
         'cues': cues.map((c) => c.toJson()).toList(),
+        if (noteCues.isNotEmpty)
+          'noteCues': noteCues.map((n) => n.toJson()).toList(),
+        if (musicalKey.isNotEmpty) 'musicalKey': musicalKey,
+        'isInstrumental': isInstrumental,
+        if (notesModel.isNotEmpty) 'notesModel': notesModel,
+        if (notesUpdatedAt != null) 'notesUpdatedAt': notesUpdatedAt,
         'tracks': tracks,
         'sourceLanguage': sourceLanguage,
         'timingSource': timingSource,
+        'lyricsEngineVersion': lyricsEngineVersion,
+        'lyricsOrigin': lyricsOrigin,
+        if (lyricsUpdatedAt != null) 'lyricsUpdatedAt': lyricsUpdatedAt,
         'syncConfidence': syncConfidence,
         'syncModel': syncModel,
         'syncOffsetMs': syncOffsetMs,
@@ -531,14 +672,83 @@ String formatDuration(double sec) {
 ({int activeIdx, int nextIdx}) findActiveCueIndex(
     List<LyricCue> cues, int nowMs) {
   if (cues.isEmpty) return (activeIdx: -1, nextIdx: -1);
-  for (var i = 0; i < cues.length; i++) {
-    final c = cues[i];
-    if (nowMs >= c.startMs && nowMs <= c.endMs) {
-      return (activeIdx: i, nextIdx: i + 1 < cues.length ? i + 1 : -1);
-    }
-    if (nowMs < c.startMs) {
-      return (activeIdx: -1, nextIdx: i);
+
+  var lo = 0;
+  var hi = cues.length - 1;
+  var candidate = -1;
+  while (lo <= hi) {
+    final mid = (lo + hi) >> 1;
+    if (cues[mid].startMs <= nowMs) {
+      candidate = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
     }
   }
-  return (activeIdx: -1, nextIdx: -1);
+
+  if (candidate >= 0 && nowMs <= cues[candidate].endMs) {
+    return (
+      activeIdx: candidate,
+      nextIdx: candidate + 1 < cues.length ? candidate + 1 : -1,
+    );
+  }
+
+  // Smooth handoff & micro-breath bridge (matches PC karaoke.js):
+  // - 65ms lookahead right before next line starts so the first word lights up on beat
+  // - Hold previous line across tiny <= 420ms breath gaps so stage doesn't flicker dim
+  final nextIdx = candidate + 1 < cues.length ? candidate + 1 : -1;
+  if (nextIdx >= 0) {
+    final nextStart = cues[nextIdx].startMs;
+    if (nextStart - nowMs <= 65 && nextStart - nowMs >= 0) {
+      return (
+        activeIdx: nextIdx,
+        nextIdx: nextIdx + 1 < cues.length ? nextIdx + 1 : -1,
+      );
+    }
+    if (candidate >= 0) {
+      final gapMs = nextStart - cues[candidate].endMs;
+      if (gapMs > 0 && gapMs <= 420) {
+        return (activeIdx: candidate, nextIdx: nextIdx);
+      }
+    }
+  }
+
+  return (activeIdx: -1, nextIdx: nextIdx);
+}
+
+({int activeIdx, int nextIdx}) findActiveNoteIndex(
+    List<NoteCue> noteCues, int nowMs) {
+  if (noteCues.isEmpty) return (activeIdx: -1, nextIdx: -1);
+
+  var lo = 0;
+  var hi = noteCues.length - 1;
+  var candidate = -1;
+  while (lo <= hi) {
+    final mid = (lo + hi) >> 1;
+    if (noteCues[mid].startMs <= nowMs) {
+      candidate = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  if (candidate >= 0 && nowMs <= noteCues[candidate].endMs) {
+    return (
+      activeIdx: candidate,
+      nextIdx: candidate + 1 < noteCues.length ? candidate + 1 : -1,
+    );
+  }
+
+  final nextIdx = candidate + 1 < noteCues.length ? candidate + 1 : -1;
+  if (nextIdx >= 0) {
+    final nextStart = noteCues[nextIdx].startMs;
+    if (nextStart - nowMs <= 55 && nextStart - nowMs >= 0) {
+      return (
+        activeIdx: nextIdx,
+        nextIdx: nextIdx + 1 < noteCues.length ? nextIdx + 1 : -1,
+      );
+    }
+  }
+  return (activeIdx: -1, nextIdx: nextIdx);
 }

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../models/song.dart';
 import '../services/library_repo.dart';
 import '../services/lyric_parser.dart';
+import '../services/lyrics_engine.dart';
 import '../services/lyrics_fetcher.dart';
 import '../services/phone_media_bridge.dart';
 import '../services/player_controller.dart';
@@ -233,6 +234,9 @@ class _EditSongScreenState extends State<EditSongScreen> {
         rawLyrics: res.rawLyrics,
         cues: res.cues,
         timingSource: res.timingSource,
+        lyricsEngineVersion: LyricsEngine.currentVersion,
+        lyricsOrigin: LyricsEngine.originFromDbSource(res.source),
+        lyricsUpdatedAt: DateTime.now().millisecondsSinceEpoch,
         syncConfidence: res.synced ? 0.92 : null,
         durationSec: latest.durationSec > 0 ? latest.durationSec : res.durationSec,
         tracks: const {},
@@ -284,6 +288,7 @@ class _EditSongScreenState extends State<EditSongScreen> {
       final rebuilt = EditSongScreen.rebuildCuesForEditedLyrics(latest, rawLyrics);
       final cleanTags = _tagsCtrl.text.trim();
       final lineCountChanged = rebuilt.cues.length != latest.cues.length;
+      final lyricsChanged = rawLyrics.trim() != latest.rawLyrics.trim();
       final updated = latest.copyWith(
         title: cleanTitle,
         artist: _artistCtrl.text.trim(),
@@ -292,6 +297,15 @@ class _EditSongScreenState extends State<EditSongScreen> {
         rawLyrics: rawLyrics,
         cues: rebuilt.cues,
         timingSource: rebuilt.timingSource,
+        lyricsEngineVersion: lyricsChanged
+            ? LyricsEngine.currentVersion
+            : latest.lyricsEngineVersion,
+        lyricsOrigin: lyricsChanged
+            ? (rebuilt.timingSource == 'bpm' ? 'manual:paste' : 'manual:edit')
+            : latest.lyricsOrigin,
+        lyricsUpdatedAt: lyricsChanged
+            ? DateTime.now().millisecondsSinceEpoch
+            : latest.lyricsUpdatedAt,
         tracks: lineCountChanged ? const {} : latest.tracks,
       );
       final saved = await widget.repo.upsertSong(updated, urgentSync: true);
@@ -369,6 +383,9 @@ class _EditSongScreenState extends State<EditSongScreen> {
         latest.copyWith(
           cues: nextCues,
           timingSource: 'manual',
+          lyricsEngineVersion: LyricsEngine.currentVersion,
+          lyricsOrigin: 'manual:tap-sync',
+          lyricsUpdatedAt: DateTime.now().millisecondsSinceEpoch,
           syncOffsetMs: 0,
         ),
         urgentSync: true,
@@ -558,7 +575,10 @@ class _EditSongScreenState extends State<EditSongScreen> {
     }
 
     return ListenableBuilder(
-      listenable: widget.player,
+      listenable: Listenable.merge([
+        widget.player,
+        widget.player.positionNotifier,
+      ]),
       builder: (context, _) {
         final p = widget.player;
         final isThisDeck = p.playingSong?.id == _song.id;

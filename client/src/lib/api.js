@@ -84,13 +84,28 @@ export const api = {
   deletePlaylist: (id) =>
     requestJson(`/api/playlists/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
-  // Backup / Restore & Library Health
+  // Backup / Restore, Library Health & Lyric Engine Rescan Studio
   backupUrl: () => '/api/library/backup',
   getLibraryHealth: () => requestJson('/api/library/health'),
   batchFetchMissingLyrics: (limit = 15) =>
     requestJson('/api/library/batch-fetch-lyrics', {
       method: 'POST',
       body: JSON.stringify({ limit }),
+    }),
+  getLibraryLyricsRescanStatus: () => requestJson('/api/library/rescan-lyrics/status'),
+  startLibraryLyricsRescan: (opts = {}) =>
+    requestJson('/api/library/rescan-lyrics', {
+      method: 'POST',
+      body: JSON.stringify(opts),
+    }),
+  cancelLibraryLyricsRescan: () =>
+    requestJson('/api/library/rescan-lyrics/cancel', {
+      method: 'POST',
+    }),
+  rescanSongLyrics: (id, opts = {}) =>
+    requestJson(`/api/songs/${encodeURIComponent(id)}/rescan-lyrics`, {
+      method: 'POST',
+      body: JSON.stringify(opts),
     }),
   restoreBackup: (payload) =>
     requestJson('/api/library/restore', {
@@ -188,8 +203,20 @@ export const api = {
       body: JSON.stringify(opts),
     }),
 
+  generateNotes: (id, opts = {}) =>
+    requestJson(`/api/songs/${encodeURIComponent(id)}/generate-notes`, {
+      method: 'POST',
+      body: JSON.stringify(opts),
+    }),
+
   fetchSongLyrics: (id, opts = {}) =>
     requestJson(`/api/songs/${encodeURIComponent(id)}/fetch-lyrics`, {
+      method: 'POST',
+      body: JSON.stringify(opts),
+    }),
+
+  autoAlignSong: (id, opts = {}) =>
+    requestJson(`/api/songs/${encodeURIComponent(id)}/auto-align`, {
       method: 'POST',
       body: JSON.stringify(opts),
     }),

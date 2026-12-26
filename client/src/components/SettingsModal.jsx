@@ -23,7 +23,7 @@ import {
 import { api } from '../lib/api.js';
 import { qrToSvgDataUri } from '../lib/qr-svg.js';
 
-export default function SettingsModal({ open, settings, updateInfo, onClose, onSaved, onLibraryRestored, onUpdateChecked, onOpenLogin }) {
+export default function SettingsModal({ open, settings, updateInfo, onClose, onSaved, onLibraryRestored, onUpdateChecked, onOpenLogin, onOpenStats }) {
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [model, setModel] = useState(settings?.model || 'gemini-3.5-flash-lite');
   const [customLang, setCustomLang] = useState(settings?.customLang || 'ar');
@@ -35,6 +35,8 @@ export default function SettingsModal({ open, settings, updateInfo, onClose, onS
   const [useCoverPalette, setUseCoverPalette] = useState(settings?.useCoverPalette !== false);
   const [reducedMotion, setReducedMotion] = useState(Boolean(settings?.reducedMotion));
   const [lowEndMode, setLowEndMode] = useState(Boolean(settings?.lowEndMode));
+  const [lyricsEnginePolicy, setLyricsEnginePolicy] = useState(settings?.lyricsEnginePolicy || 'new_only');
+  const [protectManualLyrics, setProtectManualLyrics] = useState(settings?.protectManualLyrics !== false);
 
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -83,6 +85,8 @@ export default function SettingsModal({ open, settings, updateInfo, onClose, onS
       setUseCoverPalette(settings.useCoverPalette !== false);
       setReducedMotion(Boolean(settings.reducedMotion));
       setLowEndMode(Boolean(settings.lowEndMode));
+      setLyricsEnginePolicy(settings.lyricsEnginePolicy || 'new_only');
+      setProtectManualLyrics(settings.protectManualLyrics !== false);
       setCloudRepo(settings.cloudSyncRepo || '');
       setCloudToken('');
       setMusicFolderDir(settings.musicFolderDir || '');
@@ -159,6 +163,8 @@ export default function SettingsModal({ open, settings, updateInfo, onClose, onS
         useCoverPalette,
         reducedMotion,
         lowEndMode,
+        lyricsEnginePolicy,
+        protectManualLyrics,
         musicFolderDir: musicFolderDir.trim(),
         autoMirrorMusicFolder: autoMirrorMusic,
       };
@@ -795,6 +801,54 @@ export default function SettingsModal({ open, settings, updateInfo, onClose, onS
               <span>
                 Optional: automatically translate every newly added song into the selected language
               </span>
+            </label>
+          </div>
+
+          <div
+            className="settings-section"
+            style={{
+              padding: '12px 14px',
+              borderRadius: 12,
+              background: 'rgba(255,255,255,0.035)',
+              border: '1px solid rgba(255,255,255,0.09)',
+              marginBottom: 12,
+            }}
+          >
+            <div className="label-row" style={{ marginBottom: 6 }}>
+              <label className="field-label" style={{ margin: 0 }}>
+                Lyric Engine Upgrade Policy (v2.7.1)
+              </label>
+              {onOpenStats && (
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  onClick={() => {
+                    onClose();
+                    onOpenStats();
+                  }}
+                >
+                  <RefreshCw size={12} /> Open Library Rescan Studio
+                </button>
+              )}
+            </div>
+            <select
+              value={lyricsEnginePolicy}
+              onChange={(e) => setLyricsEnginePolicy(e.target.value)}
+            >
+              <option value="new_only">
+                New songs only (keep existing songs untouched until manual rescan)
+              </option>
+              <option value="auto_upgrade_outdated">
+                Auto-upgrade outdated songs (free DB + Auto-Align when played)
+              </option>
+            </select>
+            <label className="checkbox-label" style={{ marginTop: 8 }}>
+              <input
+                type="checkbox"
+                checked={protectManualLyrics}
+                onChange={(e) => setProtectManualLyrics(e.target.checked)}
+              />
+              <span>Protect manually edited &amp; Tap-Synced lyrics during rescans</span>
             </label>
           </div>
 

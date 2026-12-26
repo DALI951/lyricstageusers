@@ -92,6 +92,8 @@ final RegExp _nonVocalTagRe = RegExp(
 
 bool _isCjkLine(String line) => _cjkRe.hasMatch(line) && !line.contains(' ');
 
+bool hasRtlCharacters(String text) => text.isNotEmpty && _rtlCharRe.hasMatch(text);
+
 bool isNonVocalCueText(String text) {
   final clean = text.trim();
   if (clean.isEmpty) return true;
@@ -512,7 +514,9 @@ KaraokeSchedule buildWordSchedule({
     }
     final msPerSyll =
         songPace?.p75MsPerSyllable ?? songPace?.msPerSyllable ?? 260;
-    final maxNatural = max(1900, (totalSylls * msPerSyll * 1.75 + 450).round());
+    final pauseCount = RegExp(r'[,.;:!?\u060C\u061B\n]').allMatches(text).length;
+    final maxNatural =
+        max(1500, (totalSylls * msPerSyll * 1.55 + pauseCount * 220 + 400).round());
     final effDur = isNonVocalCueText(text)
         ? vocalDur * 0.94
         : min(vocalDur * 0.95, maxNatural.toDouble());

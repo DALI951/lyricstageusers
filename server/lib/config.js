@@ -36,13 +36,18 @@ export function resolveAccountDirectoryUrl(explicitUrl = '') {
 
 export const GEMINI_MODELS = [
   {
+    id: 'gemini-helium',
+    label: 'Gemini Helium (Recommended — Best AI Audio, Lyrics & Notes)',
+    thinkingLevel: 'minimal',
+  },
+  {
     id: 'gemini-3.5-flash-lite',
-    label: 'Gemini 3.5 Flash-Lite (Fastest & Recommended)',
+    label: 'Gemini 3.5 Flash-Lite (Fastest & Low Cost)',
     thinkingLevel: 'minimal',
   },
   {
     id: 'gemini-4-hydrogen',
-    label: 'Gemini 4 Hydrogen (Best Lyric Nuance & Timing)',
+    label: 'Gemini 4 Hydrogen (Previous Gen Audio & Timing)',
     thinkingLevel: 'low',
   },
   {
@@ -95,11 +100,14 @@ export function getLanguageInfo(code) {
 
 export const DEFAULT_SETTINGS = {
   apiKey: '',
-  model: 'gemini-3.5-flash-lite',
+  model: 'gemini-helium',
   autoSyncOnImport: true,
+  lyricsEnginePolicy: 'new_only', // 'new_only' | 'auto_upgrade_outdated'
+  protectManualLyrics: true,
   autoMoodWithAi: true,
   autoPhoneticOnForeign: true,
   defaultViewMode: 'stage', // 'stage' | 'subtitle'
+  defaultStageDisplayMode: 'lyrics', // 'lyrics' | 'notes' | 'both' (auto-switches to 'notes' on instrumentals)
   defaultLyricTrack: 'original', // 'original' | 'english' | 'phonetic' | 'lang:<code>'
   secondaryLyricTrack: 'none', // 'none' | 'original' | 'english' | 'phonetic' | 'lang:<code>'
   customLang: 'ar',

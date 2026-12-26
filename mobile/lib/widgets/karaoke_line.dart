@@ -3,9 +3,9 @@ import '../services/karaoke_schedule.dart';
 
 /// Word-by-word karaoke renderer — the Flutter twin of the PC `KaraokeLine.jsx`.
 ///
-/// Every word lights up the moment it is sung (instead of the old behaviour of
-/// only highlighting songs that happened to have Gemini word timestamps), which
-/// is what the phone was missing compared to the PC app.
+/// Supports centered stage typography, automatic RTL script direction (Arabic,
+/// Hebrew, Persian, etc.), smooth per-word color + glow sweep, and zero-overhead
+/// plain-text rendering for inactive rows.
 class KaraokeLine extends StatelessWidget {
   final KaraokeSchedule schedule;
   final int nowMs;
@@ -16,6 +16,9 @@ class KaraokeLine extends StatelessWidget {
   final Color glowColor;
   final Color upcomingColor;
   final Color pastColor;
+  final TextAlign textAlign;
+  final TextDirection? textDirection;
+  final double inactiveFontSize;
 
   const KaraokeLine({
     super.key,
@@ -28,28 +31,39 @@ class KaraokeLine extends StatelessWidget {
     required this.glowColor,
     this.upcomingColor = const Color(0x6BFFFFFF),
     this.pastColor = const Color(0x75FFFFFF),
+    this.textAlign = TextAlign.start,
+    this.textDirection,
+    this.inactiveFontSize = 0,
   });
 
   @override
   Widget build(BuildContext context) {
-    final baseSize = isActive ? fontSize : fontSize * 0.83;
+    final baseSize = isActive
+        ? fontSize
+        : (inactiveFontSize > 0 ? inactiveFontSize : fontSize * 0.83);
     final weight = isActive ? FontWeight.w800 : FontWeight.w600;
 
     if (schedule.isEmpty) {
       return const SizedBox.shrink();
     }
 
+    final rawText = schedule.text.isNotEmpty
+        ? schedule.text
+        : schedule.lines.map((l) => l.map((w) => w.text).join(' ')).join('\n');
+    final dir = textDirection ??
+        (hasRtlCharacters(rawText) ? TextDirection.rtl : TextDirection.ltr);
+
     // Non-active lines stay cheap: plain text, no per-frame span maths.
     if (!isActive) {
-      final body = schedule.text.isNotEmpty
-          ? schedule.text
-          : schedule.lines.map((l) => l.map((w) => w.text).join(' ')).join('\n');
       return Text(
-        body,
+        rawText,
+        textAlign: textAlign,
+        textDirection: dir,
         style: TextStyle(
           fontSize: baseSize,
           fontWeight: weight,
-          height: 1.32,
+          height: 1.34,
+          letterSpacing: -0.15,
           color: isPast ? pastColor : upcomingColor,
         ),
       );
@@ -79,8 +93,8 @@ class KaraokeLine extends StatelessWidget {
             shadows: p > 0
                 ? [
                     Shadow(
-                      color: glowColor.withValues(alpha: 0.35 + 0.45 * p),
-                      blurRadius: 6 + 10 * p,
+                      color: glowColor.withValues(alpha: 0.38 + 0.48 * p),
+                      blurRadius: 8 + 12 * p,
                     ),
                   ]
                 : null,
@@ -91,11 +105,14 @@ class KaraokeLine extends StatelessWidget {
     }
 
     return RichText(
+      textAlign: textAlign,
+      textDirection: dir,
       text: TextSpan(
         style: TextStyle(
           fontSize: baseSize,
           fontWeight: weight,
-          height: 1.32,
+          height: 1.34,
+          letterSpacing: -0.25,
         ),
         children: spans,
       ),

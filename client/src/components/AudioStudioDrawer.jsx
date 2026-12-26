@@ -32,6 +32,7 @@ export default function AudioStudioDrawer({
   stereoWidth = 1.0,
   loudnessNorm = false,
   crossfadeSec = 0,
+  smartSilenceTrim = false,
   pitchSemitones,
   loopA,
   loopB,
@@ -50,6 +51,7 @@ export default function AudioStudioDrawer({
   onStereoWidthChange = null,
   onLoudnessNormChange = null,
   onCrossfadeChange = null,
+  onSmartSilenceTrimChange = null,
   onPitchChange,
   onSetLoopA,
   onSetLoopB,
@@ -485,6 +487,20 @@ export default function AudioStudioDrawer({
                     </button>
                   ))}
                 </div>
+              </div>
+            )}
+            {onSmartSilenceTrimChange && (
+              <div className="sc-row-head" style={{ marginTop: 12 }}>
+                <span className="studio-hint" style={{ margin: 0 }}>
+                  Smart Outro Silence Trim (skip dead outro)
+                </span>
+                <button
+                  type="button"
+                  className={`chip-mini ${smartSilenceTrim ? 'active' : ''}`}
+                  onClick={() => onSmartSilenceTrimChange(!smartSilenceTrim)}
+                >
+                  {smartSilenceTrim ? 'On' : 'Off'}
+                </button>
               </div>
             )}
             <p className="studio-hint">

@@ -9,6 +9,12 @@ import {
   formatLrcTime,
   formatSrtTime,
 } from './subtitle-io.js';
+import {
+  CURRENT_LYRICS_ENGINE_VERSION,
+  compareEngineVersions,
+  computeEngineBreakdown,
+  inferLyricsOrigin,
+} from './lyrics-engine.js';
 
 export { exportSongAss, exportSongEnhancedLrc, exportSongVtt };
 
@@ -131,8 +137,14 @@ export function summarizeSong(song) {
     modelVersion: song.modelVersion || '',
     mood: song.mood || null,
     timingSource: song.timingSource || 'bpm',
+    lyricsEngineVersion: song.lyricsEngineVersion || '',
+    lyricsOrigin: song.lyricsOrigin || inferLyricsOrigin(song),
+    lyricsUpdatedAt: song.lyricsUpdatedAt || null,
     syncConfidence: typeof song.syncConfidence === 'number' ? song.syncConfidence : null,
     cueCount: Array.isArray(song.cues) ? song.cues.length : 0,
+    noteCount: Array.isArray(song.noteCues) ? song.noteCues.length : 0,
+    isInstrumental: Boolean(song.isInstrumental),
+    musicalKey: song.musicalKey || '',
     availableTracks: Object.keys(song.tracks || {}).filter(
       (k) => song.tracks[k] && Object.keys(song.tracks[k]).length > 0
     ),
@@ -150,7 +162,12 @@ export function summarizeSong(song) {
 export function listSongs() {
   const db = readDb();
   return [...db.songs]
-    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    .sort(
+      (a, b) =>
+        (b.updatedAt || 0) - (a.updatedAt || 0) ||
+        (b.createdAt || 0) - (a.createdAt || 0) ||
+        String(a.id || '').localeCompare(String(b.id || ''))
+    )
     .map(summarizeSong);
 }
 
@@ -188,7 +205,7 @@ export function upsertSong(song) {
   return record;
 }
 
-export function updateSong(songId, updater) {
+export function updateSong(songId, updater, { touchUpdatedAt = true } = {}) {
   const db = readDb();
   const idx = db.songs.findIndex((s) => s.id === songId);
   if (idx === -1) return null;
@@ -199,7 +216,7 @@ export function updateSong(songId, updater) {
     ...patch,
     id: current.id,
     createdAt: current.createdAt,
-    updatedAt: Date.now(),
+    updatedAt: touchUpdatedAt ? Date.now() : current.updatedAt || current.createdAt || Date.now(),
   };
   db.songs[idx] = updated;
   writeDb(db);
@@ -442,7 +459,11 @@ const TIMING_QUALITY_RANK = {
   'ai-word': 6,
   manual: 5,
   'yt-karaoke': 5,
+  'id3-synced': 5,
+  lrclib: 4,
+  netease: 4,
   'yt-cc': 4,
+  'ai-hybrid': 4,
   'ai-line': 3,
   'yt-asr': 3,
   'ai-youtube': 2,
@@ -558,11 +579,18 @@ function mergeTwoSongs(local, incoming) {
   // merely because favorite/playCount/offset was bumped on the other device!
   const wRank = TIMING_QUALITY_RANK[winner.timingSource] ?? 0;
   const lRank = TIMING_QUALITY_RANK[loser.timingSource] ?? 0;
-  const keepLoserCues =
-    lRank > wRank &&
+  const loserHasNewerEngine =
+    compareEngineVersions(loser.lyricsEngineVersion || '', winner.lyricsEngineVersion || '') > 0 &&
     Array.isArray(loser.cues) &&
     loser.cues.length > 0 &&
-    (wRank <= 1 || (Array.isArray(winner.cues) ? winner.cues.length : 0) === 0);
+    lRank >= wRank &&
+    toEpochMs(loser.lyricsUpdatedAt) >= toEpochMs(winner.lyricsUpdatedAt);
+  const keepLoserCues =
+    loserHasNewerEngine ||
+    (lRank > wRank &&
+      Array.isArray(loser.cues) &&
+      loser.cues.length > 0 &&
+      (wRank <= 1 || (Array.isArray(winner.cues) ? winner.cues.length : 0) === 0));
 
   const hasLocalAudioOnDisk = Boolean(
     local.audioFile && (() => {
@@ -590,6 +618,16 @@ function mergeTwoSongs(local, incoming) {
     keepLoserCues ? winner.tracks : loser.tracks
   );
 
+  // Preserve synced AI musical notes cleanly across merges (never drop generated noteCues!)
+  const winnerNotes = Array.isArray(winner.noteCues) ? winner.noteCues : [];
+  const loserNotes = Array.isArray(loser.noteCues) ? loser.noteCues : [];
+  const winnerNotesTs = toEpochMs(winner.notesUpdatedAt);
+  const loserNotesTs = toEpochMs(loser.notesUpdatedAt);
+  const keepLoserNotes =
+    loserNotes.length > 0 &&
+    (winnerNotes.length === 0 || loserNotesTs > winnerNotesTs);
+  const mergedNoteCues = keepLoserNotes ? loserNotes : winnerNotes.length > 0 ? winnerNotes : loserNotes;
+
   return {
     ...loser,
     ...winner,
@@ -599,8 +637,23 @@ function mergeTwoSongs(local, incoming) {
     playCount: Math.max(Number(local.playCount) || 0, Number(incoming.playCount) || 0),
     lastPlayedAt: Math.max(toEpochMs(local.lastPlayedAt), toEpochMs(incoming.lastPlayedAt)) || null,
     cues: mergedCues,
+    noteCues: mergedNoteCues,
+    musicalKey: (keepLoserNotes ? loser.musicalKey : winner.musicalKey) || loser.musicalKey || winner.musicalKey || '',
+    isInstrumental:
+      mergedCues.length === 0 && (Boolean(winner.isInstrumental) || Boolean(loser.isInstrumental)),
+    notesModel: (keepLoserNotes ? loser.notesModel : winner.notesModel) || loser.notesModel || winner.notesModel || '',
+    notesUpdatedAt: Math.max(winnerNotesTs, loserNotesTs) || null,
     rawLyrics: keepLoserCues ? loser.rawLyrics || winner.rawLyrics || '' : winner.rawLyrics || loser.rawLyrics || '',
     timingSource: keepLoserCues ? loser.timingSource : winner.timingSource || loser.timingSource || 'none',
+    lyricsEngineVersion: keepLoserCues
+      ? loser.lyricsEngineVersion || ''
+      : winner.lyricsEngineVersion || loser.lyricsEngineVersion || '',
+    lyricsOrigin: keepLoserCues
+      ? loser.lyricsOrigin || ''
+      : winner.lyricsOrigin || loser.lyricsOrigin || '',
+    lyricsUpdatedAt: keepLoserCues
+      ? loser.lyricsUpdatedAt || null
+      : winner.lyricsUpdatedAt || loser.lyricsUpdatedAt || null,
     syncConfidence: keepLoserCues ? loser.syncConfidence : winner.syncConfidence ?? loser.syncConfidence ?? null,
     syncModel: keepLoserCues ? loser.syncModel || '' : winner.syncModel || loser.syncModel || '',
     tracks: mergedTracks,
@@ -896,6 +949,7 @@ export function analyzeLibraryHealth() {
     .slice(0, 8);
 
   const moodBreakdown = [...moodMap.values()].sort((a, b) => b.count - a.count || b.plays - a.plays);
+  const engineBreakdown = computeEngineBreakdown(songs, CURRENT_LYRICS_ENGINE_VERSION);
 
   return {
     totalSongs: songs.length,
@@ -915,6 +969,8 @@ export function analyzeLibraryHealth() {
     topArtists,
     moodBreakdown,
     duplicates,
+    currentLyricsEngineVersion: CURRENT_LYRICS_ENGINE_VERSION,
+    engineBreakdown,
   };
 }
 

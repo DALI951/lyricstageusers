@@ -7,6 +7,10 @@ const APP_PORT = Number(process.env.PORT) || 4785;
 const APP_URL = `http://127.0.0.1:${APP_PORT}`;
 const ROOT_DIR = path.resolve(__dirname, '..');
 
+// Allow remote-triggered playback (Phone "Send to PC", LAN Remote, Browser Extension)
+// without Chromium blocking audio due to missing local mouse gesture.
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+
 let mainWindow = null;
 let tray = null;
 let serverHandle = null;
@@ -138,6 +142,15 @@ async function ensureEmbeddedServer() {
   // Bring desktop window to front as soon as Google OAuth callback finishes in system browser
   globalThis.__lyricstageOnAuthComplete = () => {
     setTimeout(() => focusMainWindow(), 250);
+  };
+
+  // Wake desktop window when Phone "Send to PC" or Browser Extension hands off a song
+  globalThis.__lyricstageOnRemoteHandoff = () => {
+    try {
+      focusMainWindow();
+    } catch {
+      // ignore
+    }
   };
 
   // Show native desktop notification & add "Install Update" to System Tray when ready

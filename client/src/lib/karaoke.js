@@ -447,9 +447,10 @@ export function buildWordSchedule(
     const totalSylls = flatWords.reduce((s, w) => s + countSyllables(w), 0);
 
     // Song-adaptive ceiling: fast rap lines won't crawl across 4s instrumental tails,
-    // and slow ballad lines won't cut off 2s early while the singer holds a note!
+    // and slow ballad / punctuated lines preserve full natural breath pauses!
     const msPerSyll = songPace?.p75MsPerSyllable || songPace?.msPerSyllable || 260;
-    const maxNatural = Math.max(1900, Math.round(totalSylls * msPerSyll * 1.75 + 450));
+    const pauseCount = (String(displayText || '').match(/[,.;:!?\u060C\u061B\n]/g) || []).length;
+    const maxNatural = Math.max(1500, Math.round(totalSylls * msPerSyll * 1.55 + pauseCount * 220 + 400));
     const effDur = isNonVocalCueText(displayText)
       ? vocalDur * 0.94
       : Math.min(vocalDur * 0.95, maxNatural);

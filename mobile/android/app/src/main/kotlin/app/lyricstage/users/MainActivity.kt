@@ -1,9 +1,14 @@
 package app.lyricstage.users
 
 import android.app.Activity
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ContentUris
+import android.content.Context
 import android.content.ContentValues
 import android.content.Intent
+import androidx.core.app.NotificationCompat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -369,6 +374,105 @@ class MainActivity : AudioServiceActivity() {
                             }
                         }.start()
                     }
+                    "shareFile" -> {
+                        val filePath = call.argument<String>("path") ?: ""
+                        val mimeType = call.argument<String>("mimeType") ?: "*/*"
+                        val title = call.argument<String>("title") ?: "Share via LyricStage"
+                        try {
+                            shareFileViaSheet(filePath, mimeType, title)
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.error("SHARE_ERROR", e.message, null)
+                        }
+                    }
+                    "saveMediaToGallery" -> {
+                        val srcPath = call.argument<String>("sourcePath") ?: ""
+                        val fileName = call.argument<String>("fileName") ?: "lyricstage_clip"
+                        val mimeType = call.argument<String>("mimeType") ?: "image/png"
+                        val kind = call.argument<String>("kind") ?: "image"
+                        val subFolder = call.argument<String>("subFolder") ?: "LyricStage"
+                        Thread {
+                            try {
+                                val info = saveMediaFileToGallery(srcPath, fileName, mimeType, kind, subFolder)
+                                runOnUiThread { result.success(info) }
+                            } catch (e: Exception) {
+                                runOnUiThread { result.error("GALLERY_SAVE_ERROR", e.message, null) }
+                            }
+                        }.start()
+                    }
+                    "renderKaraokeVideoClip" -> {
+                        val outputPath = call.argument<String>("outputPath") ?: ""
+                        val audioPath = call.argument<String>("audioPath") ?: ""
+                        val coverPath = call.argument<String>("coverPath")
+                        val title = call.argument<String>("title") ?: "LyricStage"
+                        val artist = call.argument<String>("artist") ?: ""
+                        val aspect = call.argument<String>("aspect") ?: "9:16"
+                        val theme = call.argument<String>("theme") ?: "midnight"
+                        val bgDeepColor = (call.argument<Number>("bgDeepColor")?.toLong() ?: 0xFF120814L).toInt()
+                        val accentColor = (call.argument<Number>("accentColor")?.toLong() ?: 0xFFFF8CC6L).toInt()
+                        val litColor = (call.argument<Number>("litColor")?.toLong() ?: 0xFFFFB3DBL).toInt()
+                        val startMs = (call.argument<Number>("startMs")?.toLong()) ?: 0L
+                        val endMs = (call.argument<Number>("endMs")?.toLong()) ?: 10_000L
+                        @Suppress("UNCHECKED_CAST")
+                        val rawCues = (call.argument<List<Map<String, Any?>>>("cues")) ?: emptyList()
+                        val cueSpecs = rawCues.map { m ->
+                            KaraokeReelEncoder.CueSpec(
+                                text = (m["text"] ?: "").toString(),
+                                secondaryText = (m["secondaryText"] ?: "").toString(),
+                                startMs = (m["startMs"] as? Number)?.toLong() ?: 0L,
+                                endMs = (m["endMs"] as? Number)?.toLong() ?: 0L,
+                            )
+                        }
+                        val req = KaraokeReelEncoder.RenderRequest(
+                            outputPath = outputPath,
+                            audioPath = audioPath,
+                            coverPath = coverPath,
+                            title = title,
+                            artist = artist,
+                            aspect = aspect,
+                            theme = theme,
+                            bgDeepColor = bgDeepColor,
+                            accentColor = accentColor,
+                            litColor = litColor,
+                            startMs = startMs,
+                            endMs = endMs,
+                            cues = cueSpecs,
+                        )
+                        Thread {
+                            try {
+                                val res = KaraokeReelEncoder.render(req) { pct, msg ->
+                                    runOnUiThread {
+                                        try {
+                                            mediaChannel?.invokeMethod(
+                                                "onClipRenderProgress",
+                                                mapOf("progress" to pct, "message" to msg)
+                                            )
+                                        } catch (_: Exception) {}
+                                    }
+                                }
+                                runOnUiThread { result.success(res) }
+                            } catch (e: InterruptedException) {
+                                runOnUiThread { result.error("CANCELLED", "Render cancelled", null) }
+                            } catch (e: Exception) {
+                                runOnUiThread { result.error("RENDER_ERROR", e.message ?: "Video render failed", null) }
+                            }
+                        }.start()
+                    }
+                    "cancelKaraokeVideoClip" -> {
+                        KaraokeReelEncoder.cancelActiveRender()
+                        result.success(true)
+                    }
+                    "showTaskNotification" -> {
+                        val title = call.argument<String>("title") ?: "LyricStage"
+                        val body = call.argument<String>("body") ?: ""
+                        val isError = call.argument<Boolean>("isError") ?: false
+                        try {
+                            postTaskNotification(title, body, isError)
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.success(false)
+                        }
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -720,6 +824,86 @@ class MainActivity : AudioServiceActivity() {
         }
     }
 
+    private fun shareFileViaSheet(filePath: String, mimeType: String, title: String) {
+        val file = File(filePath)
+        if (!file.exists() || file.length() == 0L) {
+            throw IllegalArgumentException("File not found for sharing")
+        }
+        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(sendIntent, title).apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(chooser)
+    }
+
+    private fun saveMediaFileToGallery(
+        srcPath: String,
+        rawFileName: String,
+        mimeType: String,
+        kind: String,
+        subFolder: String
+    ): Map<String, String> {
+        val src = File(srcPath)
+        if (!src.exists() || src.length() == 0L) {
+            throw IllegalArgumentException("Source media file missing")
+        }
+        val isVideo = kind.equals("video", ignoreCase = true) || mimeType.startsWith("video/")
+        val cleanName = rawFileName.replace(Regex("[<>:\"/\\\\|?*\\x00-\\x1F]"), "_").trim()
+        val safeName = if (cleanName.isNotEmpty()) cleanName else if (isVideo) "lyricstage_reel.mp4" else "lyricstage_card.png"
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val baseDir = if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
+            val relPath = "$baseDir/$subFolder/"
+            val collection = if (isVideo) {
+                MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            } else {
+                MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val inserted = contentResolver.insert(collection, values)
+                ?: throw IllegalStateException("MediaStore insert returned null")
+            contentResolver.openOutputStream(inserted)?.use { out ->
+                FileInputStream(src).use { inp -> inp.copyTo(out) }
+            } ?: throw IllegalStateException("Cannot open gallery output stream")
+
+            values.clear()
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+            contentResolver.update(inserted, values, null, null)
+
+            return mapOf(
+                "displayPath" to "$baseDir/$subFolder/$safeName",
+                "contentUri" to inserted.toString(),
+                "fileName" to safeName,
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            val pubBase = Environment.getExternalStoragePublicDirectory(
+                if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
+            )
+            val targetDir = File(pubBase, subFolder)
+            targetDir.mkdirs()
+            val dest = File(targetDir, safeName)
+            FileInputStream(src).use { inp ->
+                FileOutputStream(dest).use { out -> inp.copyTo(out) }
+            }
+            return mapOf(
+                "displayPath" to dest.absolutePath,
+                "contentUri" to Uri.fromFile(dest).toString(),
+                "fileName" to safeName,
+            )
+        }
+    }
+
     private fun ensureYtDlpInitialized() {
         if (ytDlpInitialized) return
         synchronized(ytDlpLock) {
@@ -826,5 +1010,42 @@ class MainActivity : AudioServiceActivity() {
             "ext" to ext,
             "sizeBytes" to downloaded.length()
         )
+    }
+
+    private fun postTaskNotification(title: String, body: String, isError: Boolean) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val channelId = "lyricstage_tasks"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val existing = nm.getNotificationChannel(channelId)
+            if (existing == null) {
+                val ch = NotificationChannel(
+                    channelId,
+                    "LyricStage Tasks",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                ).apply {
+                    description = "Completion and status notifications for lyric rescans and exports"
+                }
+                nm.createNotificationChannel(ch)
+            }
+        }
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val pi = PendingIntent.getActivity(this, 47861, launchIntent, piFlags)
+        val notif = NotificationCompat.Builder(this, channelId)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(if (isError) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+        nm.notify(47861, notif)
     }
 }

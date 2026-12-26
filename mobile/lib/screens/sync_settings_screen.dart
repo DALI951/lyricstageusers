@@ -2,9 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:url_launcher/url_launcher.dart';
+import '../services/lyrics_engine.dart';
 import '../services/phone_media_bridge.dart';
 import '../services/sync_manager.dart';
 import '../services/updater_service.dart';
+import 'lyrics_rescan_sheet.dart';
 
 class SyncSettingsScreen extends StatefulWidget {
   final SyncManager sync;
@@ -1201,6 +1203,105 @@ class _SyncSettingsScreenState extends State<SyncSettingsScreen> {
                       },
                     ),
                   ],
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            _card(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.auto_fix_high_rounded,
+                          size: 18, color: Color(0xFFFF8CC6)),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Lyric Engine Policy (v${LyricsEngine.currentVersion})',
+                          style: const TextStyle(
+                              fontSize: 15, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Builder(
+                    builder: (context) {
+                      final bd = LyricsEngine.computeBreakdown(s.repo.songs);
+                      return Text(
+                        '${bd.currentCount}/${bd.total} songs on v${bd.currentVersion} · '
+                        '${bd.outdatedCount} legacy/outdated · ${bd.aiAsrCount} AI/ASR · '
+                        '${bd.manualCount} manual',
+                        style: const TextStyle(
+                            fontSize: 12, color: Color(0xAAFFE0F0)),
+                      );
+                    },
+                  ),
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<String>(
+                    initialValue: s.lyricsEnginePolicy,
+                    decoration: const InputDecoration(
+                      labelText: 'How new lyric engine versions apply',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                    items: const [
+                      DropdownMenuItem(
+                        value: LyricsEngine.policyNewOnly,
+                        child: Text('New songs only (manual rescan for older songs)'),
+                      ),
+                      DropdownMenuItem(
+                        value: LyricsEngine.policyAutoUpgrade,
+                        child: Text('Auto-upgrade outdated songs when played'),
+                      ),
+                    ],
+                    onChanged: (v) async {
+                      if (v == null) return;
+                      await s.saveLyricsEnginePrefs(policy: v);
+                      _msg(
+                        v == LyricsEngine.policyAutoUpgrade
+                            ? 'Outdated songs will auto-upgrade to v${LyricsEngine.currentVersion} when played.'
+                            : 'Only newly added songs use v${LyricsEngine.currentVersion}; existing songs stay untouched until rescan.',
+                      );
+                    },
+                  ),
+                  const SizedBox(height: 6),
+                  SwitchListTile.adaptive(
+                    contentPadding: EdgeInsets.zero,
+                    value: s.protectManualLyrics,
+                    onChanged: (v) async {
+                      await s.saveLyricsEnginePrefs(protectManual: v);
+                      _msg(v
+                          ? 'Manually edited & Tap-Synced lyrics are protected.'
+                          : 'Rescan can overwrite manually edited lyrics.');
+                    },
+                    title: const Text(
+                      'Protect manually edited & Tap-Synced lyrics',
+                      style:
+                          TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  FilledButton.tonalIcon(
+                    onPressed: () {
+                      showModalBottomSheet(
+                        context: context,
+                        isScrollControlled: true,
+                        backgroundColor: const Color(0xFF1A0D20),
+                        shape: const RoundedRectangleBorder(
+                          borderRadius:
+                              BorderRadius.vertical(top: Radius.circular(22)),
+                        ),
+                        builder: (_) => LyricsRescanSheet(
+                          repo: s.repo,
+                          sync: s,
+                        ),
+                      );
+                    },
+                    icon: const Icon(Icons.refresh_rounded, size: 17),
+                    label: const Text('Open Library Rescan Studio (All / Outdated)'),
+                  ),
                 ],
               ),
             ),

@@ -5,11 +5,17 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import '../models/song.dart';
 
+import 'lyrics_engine.dart';
+
 const Map<String, int> _timingRank = {
   'ai-word': 6,
   'manual': 5,
   'yt-karaoke': 5,
+  'id3-synced': 5,
+  'lrclib': 4,
+  'netease': 4,
   'yt-cc': 4,
+  'ai-hybrid': 4,
   'ai-line': 3,
   'yt-asr': 3,
   'ai-youtube': 2,
@@ -220,21 +226,30 @@ class LibraryRepository extends ChangeNotifier {
     _songs.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
   }
 
-  Future<void> _save() async {
+  Future<void> _saveChain = Future<void>.value();
+
+  Future<void> _save() {
     final cutoff =
         DateTime.now().millisecondsSinceEpoch - (180 * 24 * 60 * 60 * 1000);
     _deletedSongs.removeWhere((_, ts) => ts < cutoff);
     _deletedPlaylists.removeWhere((_, ts) => ts < cutoff);
-    final payload = {
+    final encoded = jsonEncode({
       'version': 2,
       'songs': _songs.map((s) => s.toLocalJson()).toList(),
       'playlists': _playlists.map((p) => p.toJson()).toList(),
       'deletedSongs': _deletedSongs,
       'deletedPlaylists': _deletedPlaylists,
-    };
-    final tmp = File('${_dbFile.path}.tmp');
-    await tmp.writeAsString(jsonEncode(payload));
-    await tmp.rename(_dbFile.path);
+    });
+    // Serialize atomic tmp -> rename writes so rapid track skips + recordPlay
+    // + sync can never collide on `library.json.tmp`.
+    final next = _saveChain.catchError((_) {}).then((_) async {
+      if (!await _dbFile.parent.exists()) return;
+      final tmp = File('${_dbFile.path}.tmp');
+      await tmp.writeAsString(encoded);
+      await tmp.rename(_dbFile.path);
+    });
+    _saveChain = next;
+    return next;
   }
 
   Future<SongRecord> upsertSong(
@@ -575,12 +590,33 @@ class LibraryRepository extends ChangeNotifier {
 
     final wRank = _timingRank[winner.timingSource] ?? 0;
     final lRank = _timingRank[loser.timingSource] ?? 0;
-    final keepLoserCues = lRank > wRank &&
+    final loserHasNewerEngine =
+        LyricsEngine.compareVersions(
+                loser.lyricsEngineVersion, winner.lyricsEngineVersion) >
+            0 &&
         loser.cues.isNotEmpty &&
-        (wRank <= 1 || winner.cues.isEmpty);
+        lRank >= wRank &&
+        (loser.lyricsUpdatedAt ?? 0) >= (winner.lyricsUpdatedAt ?? 0);
+    final keepLoserCues = loserHasNewerEngine ||
+        (lRank > wRank &&
+            loser.cues.isNotEmpty &&
+            (wRank <= 1 || winner.cues.isEmpty));
 
     final hasAudio = hasLocalAudio(local);
     final hasCover = getCoverFile(local) != null;
+
+    final winnerNotesTs = winner.notesUpdatedAt ?? 0;
+    final loserNotesTs = loser.notesUpdatedAt ?? 0;
+    final keepLoserNotes = loser.noteCues.isNotEmpty &&
+        (winner.noteCues.isEmpty || loserNotesTs > winnerNotesTs);
+    final mergedNoteCues = keepLoserNotes
+        ? loser.noteCues
+        : (winner.noteCues.isNotEmpty ? winner.noteCues : loser.noteCues);
+    final mergedCues = keepLoserCues
+        ? loser.cues
+        : (winner.cues.isNotEmpty ? winner.cues : loser.cues);
+    final mergedNotesTs =
+        winnerNotesTs > loserNotesTs ? winnerNotesTs : loserNotesTs;
 
     return SongRecord(
       id: local.id,
@@ -617,9 +653,23 @@ class LibraryRepository extends ChangeNotifier {
       rawLyrics: keepLoserCues
           ? (loser.rawLyrics.isNotEmpty ? loser.rawLyrics : winner.rawLyrics)
           : (winner.rawLyrics.isNotEmpty ? winner.rawLyrics : loser.rawLyrics),
-      cues: keepLoserCues
-          ? loser.cues
-          : (winner.cues.isNotEmpty ? winner.cues : loser.cues),
+      cues: mergedCues,
+      noteCues: mergedNoteCues,
+      musicalKey: (keepLoserNotes ? loser.musicalKey : winner.musicalKey)
+              .isNotEmpty
+          ? (keepLoserNotes ? loser.musicalKey : winner.musicalKey)
+          : (loser.musicalKey.isNotEmpty
+              ? loser.musicalKey
+              : winner.musicalKey),
+      isInstrumental:
+          mergedCues.isEmpty && (winner.isInstrumental || loser.isInstrumental),
+      notesModel: (keepLoserNotes ? loser.notesModel : winner.notesModel)
+              .isNotEmpty
+          ? (keepLoserNotes ? loser.notesModel : winner.notesModel)
+          : (loser.notesModel.isNotEmpty
+              ? loser.notesModel
+              : winner.notesModel),
+      notesUpdatedAt: mergedNotesTs > 0 ? mergedNotesTs : null,
       tracks: _mergeTrackMaps(
         keepLoserCues ? loser.tracks : winner.tracks,
         keepLoserCues ? winner.tracks : loser.tracks,
@@ -628,6 +678,19 @@ class LibraryRepository extends ChangeNotifier {
           ? winner.sourceLanguage
           : loser.sourceLanguage,
       timingSource: keepLoserCues ? loser.timingSource : winner.timingSource,
+      lyricsEngineVersion: keepLoserCues
+          ? loser.lyricsEngineVersion
+          : (winner.lyricsEngineVersion.isNotEmpty
+              ? winner.lyricsEngineVersion
+              : loser.lyricsEngineVersion),
+      lyricsOrigin: keepLoserCues
+          ? loser.lyricsOrigin
+          : (winner.lyricsOrigin.isNotEmpty
+              ? winner.lyricsOrigin
+              : loser.lyricsOrigin),
+      lyricsUpdatedAt: keepLoserCues
+          ? loser.lyricsUpdatedAt
+          : (winner.lyricsUpdatedAt ?? loser.lyricsUpdatedAt),
       syncConfidence:
           keepLoserCues ? loser.syncConfidence : winner.syncConfidence,
       syncModel: keepLoserCues ? loser.syncModel : winner.syncModel,

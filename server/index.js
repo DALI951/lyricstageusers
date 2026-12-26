@@ -46,6 +46,7 @@ import {
   exportSongVtt,
   findSongByExternalId,
   getMediaFilePath,
+  getRawDb,
   getSong,
   importLibraryBackup,
   isTrackCached,
@@ -77,6 +78,7 @@ import {
   revokePairedDevice,
   scheduleAutoCloudSync,
   startCloudSyncLoop,
+  stripSongForPortableSync,
   syncAllCloudBackends,
   syncWithGitHubCloud,
   verifyDeviceToken,
@@ -96,7 +98,23 @@ import {
 } from './lib/music-folder.js';
 import { parseSubtitleAuto } from './lib/subtitle-io.js';
 import { resolveLocalTrackLyrics } from './lib/local-lyrics.js';
-import { isSparseOrNonVocalCaptions, refineCuesWithAudioCadence } from './lib/vocal-cadence.js';
+import {
+  CURRENT_LYRICS_ENGINE_VERSION,
+  RESCAN_MODES,
+  RESCAN_SCOPES,
+  appendAutoAlignOrigin,
+  buildLyricsMeta,
+  formatLyricsOriginLabel,
+  inferLyricsOrigin,
+  originFromDbSource,
+  selectSongsForRescan,
+} from './lib/lyrics-engine.js';
+import {
+  evaluateCaptionQuality,
+  extractAudioVocalEnvelope,
+  isSparseOrNonVocalCaptions,
+  refineCuesWithAudioCadence,
+} from './lib/vocal-cadence.js';
 import {
   computeFileSha256,
   downloadFileResumable,
@@ -124,6 +142,7 @@ import {
 import {
   analyzeSongInsights,
   designMoodTheme,
+  generateNotesWithAi,
   syncLyricsWithAudio,
   testApiKey,
   transcribeYouTubeAudio,
@@ -147,7 +166,53 @@ const DISCOVERY_PORT = 4786;
 const DISCOVERY_MAGIC = 'LYRICSTAGE_DISCOVER_V1';
 let _updateCache = { at: 0, data: null };
 const _sseClients = new Set();
+const _activeAiSongJobs = new Set();
 let _latestRemoteState = null;
+
+function buildAiSyncSongPatch(song, result, { keepExistingTracksIfSame = true } = {}) {
+  const cues = Array.isArray(result?.cues) ? result.cues : [];
+  const noteCues = Array.isArray(result?.noteCues) ? result.noteCues : [];
+  const isInstrumental = Boolean(result?.isInstrumental) || (cues.length === 0 && noteCues.length > 0);
+  const sameTexts =
+    keepExistingTracksIfSame &&
+    Array.isArray(song?.cues) &&
+    song.cues.length === cues.length &&
+    song.cues.every((c, i) => String(c?.text || '').trim() === String(cues[i]?.text || '').trim());
+
+  const timingSource = isInstrumental
+    ? 'ai-instrumental'
+    : result?.timingSource || (cues.length > 0 ? 'ai-line' : 'none');
+  const origin = isInstrumental
+    ? 'ai:instrumental'
+    : timingSource === 'ai-word'
+      ? 'ai:word'
+      : timingSource === 'ai-youtube'
+        ? 'ai:youtube'
+        : 'ai:line';
+
+  const patch = {
+    cues,
+    rawLyrics: cues.length > 0 ? cues.map((c) => c.text).join('\n') : '',
+    tracks: sameTexts ? { ...(song?.tracks || {}) } : {},
+    isInstrumental,
+    timingSource,
+    ...buildLyricsMeta({ origin }),
+    syncConfidence: typeof result?.confidence === 'number' ? result.confidence : 0.88,
+    syncModel: result?.modelUsed || '',
+    syncOffsetMs: 0,
+  };
+  if (noteCues.length > 0) {
+    patch.noteCues = noteCues;
+    patch.notesModel = result?.modelUsed || '';
+    patch.notesUpdatedAt = Date.now();
+  }
+  if (result?.musicalKey) patch.musicalKey = result.musicalKey;
+  if (result?.bpm && Number.isFinite(Number(result.bpm))) patch.bpm = Math.round(Number(result.bpm));
+  if (result?.sourceLanguage && result.sourceLanguage !== 'auto') {
+    patch.sourceLanguage = result.sourceLanguage;
+  }
+  return patch;
+}
 let _lanListening = false;
 let _udpDiscoverySocket = null;
 
@@ -286,18 +351,18 @@ const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '16mb' }));
 
-// Restricted CORS for local app, mobile WebViews, and the LyricStage Chrome/Edge browser extension
+// Restricted CORS for local app, LAN devices, mobile WebViews, and the LyricStage Chrome/Edge browser extension
 app.use((req, res, next) => {
   const origin = String(req.headers.origin || '');
   if (
     !origin ||
     origin === 'null' ||
     /^(?:chrome|edge|moz)-extension:\/\//i.test(origin) ||
-    /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/i.test(origin)
+    /^https?:\/\/(?:127\.0\.0\.1|localhost|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)(?::\d+)?$/i.test(origin)
   ) {
     res.setHeader('Access-Control-Allow-Origin', origin || '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-LyricStage-Token');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-LyricStage-Token, Authorization');
   }
   if (req.method === 'OPTIONS') return res.sendStatus(204);
   next();
@@ -317,7 +382,9 @@ function requireLocalOnly(req, res, next) {
 
 function requireSyncAuth(req, res, next) {
   if (isLocalRequest(req)) return next();
-  const tok = req.headers['x-lyricstage-token'] || req.query?.token || '';
+  const authHeader = String(req.headers.authorization || '').trim();
+  const bearerTok = /^Bearer\s+(.+)$/i.test(authHeader) ? authHeader.replace(/^Bearer\s+/i, '').trim() : '';
+  const tok = req.headers['x-lyricstage-token'] || bearerTok || req.query?.token || '';
   const device = verifyDeviceToken(tok);
   if (!device) {
     return res.status(401).json({
@@ -351,7 +418,7 @@ app.use((req, res, next) => {
     ) {
       const isUrgent =
         req.method === 'DELETE' ||
-        /\/(?:transform|sync|insights|mood\/ai|import|import-subtitles|restore|send|download-audio)(?:\/|$)/i.test(
+        /\/(?:transform|sync|rescan-lyrics|auto-align|insights|mood\/ai|import|import-subtitles|restore|send|download-audio)(?:\/|$)/i.test(
           req.path
         );
       scheduleAutoCloudSync(notifyLibrarySynced, isUrgent ? 300 : 1500);
@@ -1304,6 +1371,7 @@ app.patch('/api/songs/:id', (req, res) => {
     patch.timingSource = 'bpm';
     patch.syncConfidence = null;
     patch.tracks = {};
+    Object.assign(patch, buildLyricsMeta({ origin: parsed.cues.length > 0 ? 'manual:paste' : 'none' }));
   } else if (typeof body.rawLyrics === 'string') {
     patch.rawLyrics = body.rawLyrics;
   }
@@ -1327,6 +1395,12 @@ app.patch('/api/songs/:id', (req, res) => {
     if (typeof body.timingSource === 'string') {
       patch.timingSource = body.timingSource;
     }
+    Object.assign(
+      patch,
+      buildLyricsMeta({
+        origin: body.timingSource === 'manual' ? 'manual:tap-sync' : 'manual:edit',
+      })
+    );
   }
 
   // Mood preset switching or custom mood update
@@ -1828,6 +1902,7 @@ app.post('/api/songs/:id/import-subtitles', upload.single('subtitle'), (req, res
     rawLyrics: parsed.rawLyrics,
     durationSec: existing.durationSec || parsed.durationSec,
     timingSource: parsed.hasWordTiming ? 'ai-word' : 'manual',
+    ...buildLyricsMeta({ origin: 'manual:subtitle-import' }),
     syncOffsetMs: 0,
     tracks: {},
   });
@@ -1916,6 +1991,7 @@ app.post('/api/library/batch-fetch-lyrics', requireLocalOnly, async (req, res) =
         rawLyrics: result.rawLyrics || song.rawLyrics,
         cues: result.cues?.length ? result.cues : song.cues,
         timingSource: result.timingSource || song.timingSource,
+        ...buildLyricsMeta({ origin: originFromDbSource(result.source) }),
         syncConfidence: result.synced ? 0.92 : song.syncConfidence,
         durationSec: song.durationSec || result.durationSec || 0,
       });
@@ -1932,6 +2008,460 @@ app.post('/api/library/batch-fetch-lyrics', requireLocalOnly, async (req, res) =
     scheduleAutoCloudSync(notifyLibrarySynced);
   }
   res.json({ ok: true, checked, matched, synced, updatedIds });
+});
+
+// ---------------------------------------------------------------------------
+// Lyric Engine Rescan Studio (Single Song + Full/Filtered Library Rescan)
+// Re-evaluates existing songs with the latest v2.7.1 engine even if they already
+// have lyrics, with in-process job lock, immediate cancel, and live SSE progress.
+// ---------------------------------------------------------------------------
+
+function sameCueTexts(a = [], b = []) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (String(a[i]?.text || '').trim() !== String(b[i]?.text || '').trim()) return false;
+  }
+  return true;
+}
+
+async function rescanSongWithLatestEngine(
+  songId,
+  {
+    mode = 'free_upgrade',
+    apiKey = '',
+    model = '',
+    markAuditedAsCurrent = true,
+  } = {}
+) {
+  const song = getSong(songId);
+  if (!song) {
+    return {
+      ok: false,
+      songId,
+      title: '',
+      status: 'failed',
+      detail: 'Song not found.',
+    };
+  }
+
+  const normMode = RESCAN_MODES.includes(mode) ? mode : 'ai_full';
+  const beforeOrigin = inferLyricsOrigin(song);
+  const beforeVersion = String(song.lyricsEngineVersion || '').trim();
+  const before = {
+    timingSource: song.timingSource || 'none',
+    lyricsOrigin: beforeOrigin,
+    lyricsEngineVersion: beforeVersion,
+    cueCount: Array.isArray(song.cues) ? song.cues.length : 0,
+    noteCount: Array.isArray(song.noteCues) ? song.noteCues.length : 0,
+  };
+
+  const audioPath = song.audioFile ? getMediaFilePath(song.id, song.audioFile) : null;
+  const hasAudio = Boolean(audioPath && fs.existsSync(audioPath));
+  const settings = readSettings();
+  const effApiKey = apiKey || resolveApiKey();
+  const effModel = model || settings.model;
+
+  try {
+    if (!effApiKey) {
+      return {
+        ok: false,
+        songId: song.id,
+        title: song.title,
+        status: 'failed',
+        before,
+        after: before,
+        detail: 'Add your Gemini API key in Settings to scan audio with AI.',
+        song,
+      };
+    }
+
+    // Notes-only AI mode: generates synced musical notes without replacing existing lyrics
+    if (normMode === 'ai_notes_only') {
+      if (!hasAudio && !(song.source === 'youtube' && song.youtubeId)) {
+        return {
+          ok: true,
+          songId: song.id,
+          title: song.title,
+          status: 'skipped',
+          before,
+          after: before,
+          detail: 'Attach or download audio first to generate musical notes.',
+          song,
+        };
+      }
+      const nRes = await generateNotesWithAi({
+        apiKey: effApiKey,
+        model: effModel,
+        audioPath: hasAudio ? audioPath : '',
+        mimeType: song.audioMime,
+        videoId: !hasAudio && song.source === 'youtube' ? song.youtubeId : '',
+        durationSec: song.durationSec || 0,
+        title: song.title,
+        styleTags: song.styleTags,
+      });
+      const patch = {
+        noteCues: nRes.noteCues,
+        notesModel: nRes.modelUsed,
+        notesUpdatedAt: Date.now(),
+        ...(nRes.musicalKey ? { musicalKey: nRes.musicalKey } : {}),
+        ...(nRes.bpm ? { bpm: nRes.bpm } : {}),
+        ...((!Array.isArray(song.cues) || song.cues.length === 0) && nRes.isInstrumental
+          ? {
+              isInstrumental: true,
+              timingSource: 'ai-instrumental',
+              ...buildLyricsMeta({ origin: 'ai:instrumental' }),
+            }
+          : {}),
+      };
+      const updated = updateSong(song.id, patch);
+      return {
+        ok: true,
+        songId: song.id,
+        title: song.title,
+        status: 'upgraded',
+        before,
+        after: {
+          timingSource: updated.timingSource,
+          lyricsOrigin: inferLyricsOrigin(updated),
+          lyricsEngineVersion: updated.lyricsEngineVersion || CURRENT_LYRICS_ENGINE_VERSION,
+          cueCount: updated.cues?.length || 0,
+          noteCount: updated.noteCues?.length || 0,
+        },
+        detail: `AI Notes (${nRes.noteCues.length} phrases${nRes.musicalKey ? ` · ${nRes.musicalKey}` : ''})`,
+        song: updated,
+      };
+    }
+
+    // Pure AI Full Audio Rescan: listens directly to the real audio (never scrapes LRCLIB / NetEase / YT auto-captions!)
+    if (hasAudio) {
+      const isUserAuthored =
+        song.source === 'paste' ||
+        (song.source === 'suno' && Array.isArray(song.cues) && song.cues.length > 0 && song.timingSource === 'bpm');
+      const inputCues = isUserAuthored ? song.cues : [];
+
+      const syncRes = await syncLyricsWithAudio({
+        apiKey: effApiKey,
+        model: effModel,
+        audioPath,
+        mimeType: song.audioMime,
+        cues: inputCues,
+        durationSec: song.durationSec || 0,
+        title: song.title,
+        styleTags: song.styleTags,
+        sourceLanguage: song.sourceLanguage,
+        trustGuideWindows: false,
+        includeNotes: true,
+      });
+      const patch = buildAiSyncSongPatch(song, syncRes);
+      const updated = updateSong(song.id, patch);
+      return {
+        ok: true,
+        songId: song.id,
+        title: song.title,
+        status: 'upgraded',
+        before,
+        after: {
+          timingSource: updated.timingSource,
+          lyricsOrigin: updated.lyricsOrigin,
+          lyricsEngineVersion: CURRENT_LYRICS_ENGINE_VERSION,
+          cueCount: updated.cues?.length || 0,
+          noteCount: updated.noteCues?.length || 0,
+        },
+        detail: updated.isInstrumental
+          ? `Instrumental · AI Notes (${updated.noteCues?.length || 0} phrases)`
+          : `${formatLyricsOriginLabel(updated.lyricsOrigin)} (${updated.cues?.length || 0} lines · ${updated.noteCues?.length || 0} notes)`,
+        song: updated,
+      };
+    }
+
+    if (song.source === 'youtube' && song.youtubeId) {
+      const tr = await transcribeYouTubeAudio({
+        apiKey: effApiKey,
+        model: effModel,
+        videoId: song.youtubeId,
+        videoTitle: song.title,
+        durationSec: song.durationSec || 0,
+      });
+      const patch = buildAiSyncSongPatch(song, {
+        ...tr,
+        timingSource: tr.isInstrumental ? 'ai-instrumental' : 'ai-youtube',
+        confidence: 0.85,
+      });
+      if (Object.keys(tr.englishMap || {}).length > 0) patch.tracks.english = tr.englishMap;
+      if (Object.keys(tr.phoneticMap || {}).length > 0) patch.tracks.phonetic = tr.phoneticMap;
+      const updated = updateSong(song.id, patch);
+      return {
+        ok: true,
+        songId: song.id,
+        title: song.title,
+        status: 'upgraded',
+        before,
+        after: {
+          timingSource: updated.timingSource,
+          lyricsOrigin: updated.lyricsOrigin,
+          lyricsEngineVersion: CURRENT_LYRICS_ENGINE_VERSION,
+          cueCount: updated.cues?.length || 0,
+          noteCount: updated.noteCues?.length || 0,
+        },
+        detail: updated.isInstrumental
+          ? `Instrumental · AI Notes (${updated.noteCues?.length || 0} phrases)`
+          : `Gemini AI YT (${updated.cues?.length || 0} lines · ${updated.noteCues?.length || 0} notes)`,
+        song: updated,
+      };
+    }
+
+    return {
+      ok: true,
+      songId: song.id,
+      title: song.title,
+      status: 'skipped',
+      before,
+      after: before,
+      detail: 'No audio attached yet — attach or download audio to analyze with AI.',
+      song,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      songId: song.id,
+      title: song.title,
+      status: 'failed',
+      before,
+      after: before,
+      detail: err?.message || 'AI rescan failed',
+      song,
+    };
+  }
+}
+
+let _rescanJob = {
+  running: false,
+  cancelRequested: false,
+  id: '',
+  scope: 'outdated',
+  mode: 'ai_full',
+  protectManual: true,
+  startedAt: 0,
+  finishedAt: 0,
+  cancelled: false,
+  total: 0,
+  processed: 0,
+  upgraded: 0,
+  realigned: 0,
+  unchanged: 0,
+  skipped: 0,
+  failed: 0,
+  currentSongId: '',
+  currentTitle: '',
+  results: [],
+};
+
+function publicRescanStatus() {
+  return {
+    ok: true,
+    currentEngineVersion: CURRENT_LYRICS_ENGINE_VERSION,
+    running: _rescanJob.running,
+    cancelRequested: _rescanJob.cancelRequested,
+    id: _rescanJob.id,
+    scope: _rescanJob.scope,
+    mode: _rescanJob.mode,
+    protectManual: _rescanJob.protectManual,
+    startedAt: _rescanJob.startedAt,
+    finishedAt: _rescanJob.finishedAt,
+    cancelled: _rescanJob.cancelled,
+    total: _rescanJob.total,
+    processed: _rescanJob.processed,
+    upgraded: _rescanJob.upgraded,
+    realigned: _rescanJob.realigned,
+    unchanged: _rescanJob.unchanged,
+    skipped: _rescanJob.skipped,
+    failed: _rescanJob.failed,
+    currentSongId: _rescanJob.currentSongId,
+    currentTitle: _rescanJob.currentTitle,
+    results: _rescanJob.results.slice(0, 80),
+  };
+}
+
+app.get('/api/library/rescan-lyrics/status', (_req, res) => {
+  res.json(publicRescanStatus());
+});
+
+app.post('/api/library/rescan-lyrics/cancel', requireLocalOnly, (_req, res) => {
+  if (!_rescanJob.running) {
+    return res.json({ ...publicRescanStatus(), message: 'No rescan is currently running.' });
+  }
+  _rescanJob.cancelRequested = true;
+  broadcastSse('lyrics_rescan_progress', { ...publicRescanStatus(), ts: Date.now() });
+  res.json({ ...publicRescanStatus(), message: 'Stopping rescan after current song…' });
+});
+
+app.post('/api/library/rescan-lyrics', requireLocalOnly, async (req, res) => {
+  // Single-job in-process lock: never run overlapping rescans
+  if (_rescanJob.running) {
+    return res.status(409).json({
+      error: 'A lyric engine rescan is already running. Wait for it to finish or click Stop.',
+      status: publicRescanStatus(),
+    });
+  }
+
+  const scope = RESCAN_SCOPES.includes(String(req.body?.scope || ''))
+    ? String(req.body.scope)
+    : 'outdated';
+  const mode = RESCAN_MODES.includes(String(req.body?.mode || ''))
+    ? String(req.body.mode)
+    : 'ai_full';
+  const protectManual = req.body?.protectManual !== false;
+  const songIds = Array.isArray(req.body?.songIds) ? req.body.songIds.map(String) : null;
+
+  const db = getRawDb();
+  const targets = selectSongsForRescan(db.songs || [], {
+    scope,
+    protectManual,
+    songIds,
+    currentVersion: CURRENT_LYRICS_ENGINE_VERSION,
+  });
+
+  if (targets.length === 0) {
+    return res.json({
+      ...publicRescanStatus(),
+      started: false,
+      total: 0,
+      message: 'No songs matched the selected rescan filter.',
+    });
+  }
+
+  const settings = readSettings();
+  const apiKey = resolveApiKey(req.body?.apiKey);
+  const model = req.body?.model || settings.model;
+
+  _rescanJob = {
+    running: true,
+    cancelRequested: false,
+    id: `rescan_${crypto.randomBytes(4).toString('hex')}`,
+    scope,
+    mode,
+    protectManual,
+    startedAt: Date.now(),
+    finishedAt: 0,
+    cancelled: false,
+    total: targets.length,
+    processed: 0,
+    upgraded: 0,
+    realigned: 0,
+    unchanged: 0,
+    skipped: 0,
+    failed: 0,
+    currentSongId: targets[0].id,
+    currentTitle: targets[0].title,
+    results: [],
+  };
+
+  broadcastSse('lyrics_rescan_progress', { ...publicRescanStatus(), ts: Date.now() });
+  res.json({ ...publicRescanStatus(), started: true });
+
+  // Run sequentially in background so cancellation stops immediately & already-upgraded songs persist safely
+  (async () => {
+    let anyMutated = false;
+    try {
+      for (const t of targets) {
+        if (_rescanJob.cancelRequested) {
+          _rescanJob.cancelled = true;
+          break;
+        }
+        _rescanJob.currentSongId = t.id;
+        _rescanJob.currentTitle = t.title;
+        broadcastSse('lyrics_rescan_progress', { ...publicRescanStatus(), ts: Date.now() });
+
+        const outcome = await rescanSongWithLatestEngine(t.id, {
+          mode,
+          apiKey,
+          model,
+          markAuditedAsCurrent: true,
+        });
+
+        _rescanJob.processed++;
+        if (outcome.status === 'upgraded') {
+          _rescanJob.upgraded++;
+          anyMutated = true;
+        } else if (outcome.status === 'realigned') {
+          _rescanJob.realigned++;
+          anyMutated = true;
+        } else if (outcome.status === 'skipped') {
+          _rescanJob.skipped++;
+        } else if (outcome.status === 'failed') {
+          _rescanJob.failed++;
+        } else {
+          _rescanJob.unchanged++;
+          if (outcome.after?.lyricsEngineVersion !== outcome.before?.lyricsEngineVersion) {
+            anyMutated = true;
+          }
+        }
+
+        _rescanJob.results.unshift({
+          songId: outcome.songId,
+          title: outcome.title,
+          status: outcome.status,
+          beforeOrigin: outcome.before?.lyricsOrigin || 'none',
+          beforeVersion: outcome.before?.lyricsEngineVersion || '',
+          afterOrigin: outcome.after?.lyricsOrigin || 'none',
+          afterVersion: outcome.after?.lyricsEngineVersion || '',
+          detail: outcome.detail || '',
+          ts: Date.now(),
+        });
+        if (_rescanJob.results.length > 80) _rescanJob.results.length = 80;
+
+        broadcastSse('lyrics_rescan_progress', { ...publicRescanStatus(), ts: Date.now() });
+        if (outcome.status === 'upgraded' || outcome.status === 'realigned') {
+          broadcastSse('library_changed', {
+            reason: 'lyrics_rescan',
+            songId: outcome.songId,
+            ts: Date.now(),
+          });
+        }
+      }
+    } finally {
+      _rescanJob.running = false;
+      _rescanJob.currentSongId = '';
+      _rescanJob.currentTitle = '';
+      _rescanJob.finishedAt = Date.now();
+      broadcastSse('lyrics_rescan_progress', { ...publicRescanStatus(), ts: Date.now() });
+      if (anyMutated) {
+        broadcastSse('library_changed', {
+          reason: 'lyrics_rescan_complete',
+          upgraded: _rescanJob.upgraded,
+          realigned: _rescanJob.realigned,
+          ts: Date.now(),
+        });
+        scheduleAutoCloudSync(notifyLibrarySynced, 500);
+      }
+    }
+  })();
+});
+
+app.post('/api/songs/:id/rescan-lyrics', async (req, res) => {
+  const mode = RESCAN_MODES.includes(String(req.body?.mode || ''))
+    ? String(req.body.mode)
+    : 'ai_full';
+  const apiKey = resolveApiKey(req.body?.apiKey);
+  const model = req.body?.model || readSettings().model;
+  const outcome = await rescanSongWithLatestEngine(req.params.id, {
+    mode,
+    apiKey,
+    model,
+    markAuditedAsCurrent: true,
+  });
+  if (!outcome.ok && outcome.detail === 'Song not found.') {
+    return res.status(404).json({ error: 'Song not found.' });
+  }
+  if (outcome.status === 'upgraded' || outcome.status === 'realigned') {
+    broadcastSse('library_changed', {
+      reason: 'song_rescan',
+      songId: req.params.id,
+      ts: Date.now(),
+    });
+    scheduleAutoCloudSync(notifyLibrarySynced, 400);
+  }
+  res.json(outcome);
 });
 
 app.post('/api/library/restore', requireLocalOnly, (req, res) => {
@@ -2183,6 +2713,13 @@ async function runSunoImportPipeline({
     tracks: alreadyWordSynced ? existing.tracks || {} : existing?.tracks || {},
     sourceLanguage: alreadyWordSynced ? existing.sourceLanguage || 'auto' : 'auto',
     timingSource: alreadyWordSynced ? existing.timingSource : parsed.cues.length > 0 ? 'bpm' : 'none',
+    ...(alreadyWordSynced
+      ? {
+          lyricsEngineVersion: existing.lyricsEngineVersion || '',
+          lyricsOrigin: existing.lyricsOrigin || inferLyricsOrigin(existing),
+          lyricsUpdatedAt: existing.lyricsUpdatedAt || null,
+        }
+      : buildLyricsMeta({ origin: parsed.cues.length > 0 ? 'suno:prompt' : 'none' })),
     syncConfidence: alreadyWordSynced ? existing.syncConfidence : null,
     syncModel: alreadyWordSynced ? existing.syncModel || '' : '',
     syncOffsetMs: existing?.syncOffsetMs || 0,
@@ -2215,14 +2752,14 @@ async function runSunoImportPipeline({
   const hasSavedAudio = Boolean(song.audioFile);
   const apiKey = resolveApiKey();
   const shouldAutoTreat = Boolean(
-    autoSync && hasSavedAudio && apiKey && !alreadyWordSynced && !song.isInstrumental
+    autoSync && hasSavedAudio && apiKey && !alreadyWordSynced
   );
 
   if (broadcastLive) {
     emit(
       shouldAutoTreat ? 'syncing' : 'ready',
       shouldAutoTreat
-        ? `Downloaded “${song.title}” — syncing exact vocal timestamps with Gemini AI…`
+        ? `Downloaded “${song.title}” — analyzing vocals & musical notes with Gemini AI…`
         : hasSavedAudio
           ? `“${song.title}” is ready to play!`
           : `Imported “${song.title}” (Suno protected this audio — attach an MP3 if needed).`,
@@ -2245,26 +2782,18 @@ async function runSunoImportPipeline({
         durationSec: song.durationSec,
         title: song.title,
         styleTags: song.styleTags,
+        includeNotes: true,
       });
-      const patch = {
-        cues: result.cues,
-        timingSource: result.timingSource,
-        syncConfidence: result.confidence,
-        syncModel: result.modelUsed,
-      };
-      if (result.sourceLanguage && result.sourceLanguage !== 'auto') {
-        patch.sourceLanguage = result.sourceLanguage;
-      }
-      if (!song.rawLyrics && result.cues.length > 0) {
-        patch.rawLyrics = result.cues.map((c) => c.text).join('\n');
-      }
+      const patch = buildAiSyncSongPatch(song, result);
       const treated = updateSong(song.id, patch);
       if (treated) song = treated;
       const autoTr = await maybeAutoTranslateSong(song.id);
       if (autoTr) song = autoTr;
       emit(
         'ready',
-        `“${song.title}” synced (${Math.round((result.confidence || 0.9) * 100)}% match) — ready!`,
+        song.isInstrumental
+          ? `“${song.title}” analyzed — Instrumental Notes (${song.noteCues?.length || 0} phrases) ready!`
+          : `“${song.title}” AI-synced (${song.cues?.length || 0} lines · ${song.noteCues?.length || 0} notes) — ready!`,
         { songId: song.id, song, synced: true, modelUsed: result.modelUsed }
       );
       broadcastSse('library_changed', { reason: 'suno_synced', songId: song.id, ts: Date.now() });
@@ -2333,6 +2862,7 @@ app.post('/api/extension/send', upload.single('audio'), async (req, res) => {
     const url = String(req.body?.url || '').trim();
     const autoSync = String(req.body?.autoSync ?? 'true') !== 'false';
     const skipCaptions = String(req.body?.skipCaptions ?? 'false') === 'true';
+    globalThis.__lyricstageOnRemoteHandoff?.();
 
     if (isSunoUrl(url)) {
       const result = await runSunoImportPipeline({
@@ -2355,7 +2885,7 @@ app.post('/api/extension/send', upload.single('audio'), async (req, res) => {
         source: 'extension',
         kind: 'youtube',
         stage: 'extracting',
-        message: 'Importing YouTube video & real subtitles…',
+        message: 'Importing YouTube track for Gemini AI audio analysis…',
         ts: Date.now(),
       });
 
@@ -2384,36 +2914,15 @@ app.post('/api/extension/send', upload.single('audio'), async (req, res) => {
         }
       }
 
-      const cues = skipCaptions ? [] : info.cues;
-      const rawLyrics = cues.map((c) => c.text).join('\n');
-      const timingSource =
-        cues.length === 0
-          ? 'none'
-          : info.hasKaraokeBeats
-            ? 'yt-karaoke'
-            : info.captionTier === 'asr'
-              ? 'yt-asr'
-              : 'yt-cc';
-
-      const mood = inferMood({ title: info.title, styleTags: info.styleTags, lyrics: rawLyrics.slice(0, 600) });
-      if (info.nativePalette?.litColor && /^#[0-9a-fA-F]{6}$/.test(info.nativePalette.litColor)) {
-        mood.palette.lit = info.nativePalette.litColor;
-        mood.palette.accent = info.nativePalette.litColor;
-        mood.palette.glow = hexToRgba(info.nativePalette.litColor, 0.62);
-        mood.palette.accentSoft = hexToRgba(info.nativePalette.litColor, 0.24);
-      }
-
-      const tracks = { ...(existing?.tracks || {}) };
-      if (!skipCaptions) {
-        if (info.englishTrackMap && !tracks.english) tracks.english = info.englishTrackMap;
-        else if ((info.sourceLanguage || '').toLowerCase().startsWith('en') && cues.length > 0 && !tracks.english) {
-          tracks.english = Object.fromEntries(cues.map((c) => [c.id, c.text]));
-        }
-      }
-
       const finalAudioFile = dlAudio?.fileName || (hasExistingAudio ? existing.audioFile : '');
       const finalAudioMime = dlAudio?.mimeType || (hasExistingAudio ? existing.audioMime : '');
       const finalAudioSource = dlAudio ? 'yt-download' : (hasExistingAudio ? (existing.audioSource || 'yt-download') : '');
+
+      const mood = inferMood({ title: info.title, styleTags: info.styleTags, lyrics: '' });
+      const keepExistingAi =
+        existing &&
+        ['ai-word', 'ai-line', 'ai-youtube', 'ai-instrumental', 'manual'].includes(existing.timingSource) &&
+        ((existing.cues?.length || 0) > 0 || (existing.noteCues?.length || 0) > 0);
 
       let song = upsertSong({
         id: songId,
@@ -2434,38 +2943,36 @@ app.post('/api/extension/send', upload.single('audio'), async (req, res) => {
         audioSource: finalAudioSource,
         audioProtected: false,
         durationSec: info.durationSec,
-        bpm: null,
+        bpm: existing?.bpm || null,
         styleTags: info.styleTags,
         displayTags: info.displayTags,
-        rawLyrics,
+        rawLyrics: keepExistingAi ? existing.rawLyrics || '' : '',
         sections: [],
-        cues,
-        tracks,
-        sourceLanguage: info.sourceLanguage,
-        captionTier: info.captionTier,
-        selectedTrackLang: info.selectedTrackLang,
-        availableCaptions: info.availableCaptions,
-        timingSource,
-        syncConfidence: cues.length > 0 ? (info.hasKaraokeBeats ? 1 : 0.92) : null,
+        cues: keepExistingAi ? existing.cues || [] : [],
+        noteCues: keepExistingAi ? existing.noteCues || [] : [],
+        musicalKey: keepExistingAi ? existing.musicalKey || '' : '',
+        isInstrumental: keepExistingAi ? Boolean(existing.isInstrumental) : false,
+        tracks: keepExistingAi ? existing.tracks || {} : {},
+        sourceLanguage: keepExistingAi ? existing.sourceLanguage || 'auto' : 'auto',
+        timingSource: keepExistingAi ? existing.timingSource : 'none',
+        ...buildLyricsMeta({ origin: keepExistingAi ? existing.lyricsOrigin || 'ai:word' : 'none' }),
+        syncConfidence: keepExistingAi ? existing.syncConfidence : null,
         syncOffsetMs: existing?.syncOffsetMs || 0,
         mood,
         favorite: existing?.favorite || false,
       });
 
       const apiKey = resolveApiKey();
-      const captionsAreWeak = isSparseOrNonVocalCaptions(cues, info.durationSec);
-      const needsAiFallback = Boolean(autoSync && !skipCaptions && captionsAreWeak && apiKey);
+      const needsAiAnalysis = Boolean(autoSync && !skipCaptions && !keepExistingAi && apiKey);
 
       broadcastSse('import_progress', {
         source: 'extension',
         kind: 'youtube',
-        stage: needsAiFallback ? 'syncing' : 'ready',
-        message: needsAiFallback
-          ? `Saved audio & cover for “${song.title}” — scanning vocals with AI…`
+        stage: needsAiAnalysis ? 'syncing' : 'ready',
+        message: needsAiAnalysis
+          ? `Saved audio for “${song.title}” — AI is tracking lyrics, timing & musical notes…`
           : finalAudioFile
-            ? cues.length > 0
-              ? `Saved audio (${path.extname(finalAudioFile).slice(1).toUpperCase()}) & cover for “${song.title}” (${cues.length} subtitle lines)!`
-              : `Saved audio & cover for “${song.title}” (no captions found).`
+            ? `Saved audio & cover for “${song.title}”!`
             : `Imported “${song.title}” (cover saved; audio download pending${audioError ? `: ${audioError}` : ''}).`,
         songId: song.id,
         song,
@@ -2475,7 +2982,7 @@ app.post('/api/extension/send', upload.single('audio'), async (req, res) => {
       });
       broadcastSse('library_changed', { reason: 'yt_import', songId: song.id, ts: Date.now() });
 
-      if (needsAiFallback) {
+      if (needsAiAnalysis) {
         (async () => {
           try {
             const st = readSettings();
@@ -2490,16 +2997,9 @@ app.post('/api/extension/send', upload.single('audio'), async (req, res) => {
                 durationSec: song.durationSec,
                 title: song.title,
                 styleTags: song.styleTags,
-                sourceLanguage: song.sourceLanguage,
+                includeNotes: true,
               });
-              song = updateSong(song.id, {
-                cues: syncRes.cues,
-                rawLyrics: syncRes.cues.map((c) => c.text).join('\n'),
-                sourceLanguage: syncRes.sourceLanguage && syncRes.sourceLanguage !== 'auto' ? syncRes.sourceLanguage : song.sourceLanguage,
-                timingSource: syncRes.timingSource,
-                syncConfidence: syncRes.confidence,
-                syncModel: syncRes.modelUsed,
-              });
+              song = updateSong(song.id, buildAiSyncSongPatch(song, syncRes));
             } else {
               const tr = await transcribeYouTubeAudio({
                 apiKey,
@@ -2508,25 +3008,23 @@ app.post('/api/extension/send', upload.single('audio'), async (req, res) => {
                 videoTitle: song.title,
                 durationSec: song.durationSec,
               });
-              const nextTracks = { ...(song.tracks || {}) };
-              if (Object.keys(tr.englishMap).length > 0) nextTracks.english = tr.englishMap;
-              if (Object.keys(tr.phoneticMap).length > 0) nextTracks.phonetic = tr.phoneticMap;
-              song = updateSong(song.id, {
-                cues: tr.cues,
-                rawLyrics: tr.cues.map((c) => c.text).join('\n'),
-                tracks: nextTracks,
-                sourceLanguage: tr.sourceLanguage,
-                timingSource: 'ai-youtube',
-                syncConfidence: 0.82,
-                syncModel: tr.modelUsed,
+              const patch = buildAiSyncSongPatch(song, {
+                ...tr,
+                timingSource: tr.isInstrumental ? 'ai-instrumental' : 'ai-youtube',
+                confidence: 0.85,
               });
+              if (Object.keys(tr.englishMap || {}).length > 0) patch.tracks.english = tr.englishMap;
+              if (Object.keys(tr.phoneticMap || {}).length > 0) patch.tracks.phonetic = tr.phoneticMap;
+              song = updateSong(song.id, patch);
             }
             await maybeAutoTranslateSong(song.id).catch(() => null);
             broadcastSse('import_progress', {
               source: 'extension',
               kind: 'youtube',
               stage: 'ready',
-              message: `AI transcribed ${song.cues?.length || 0} lines for “${song.title}”!`,
+              message: song.isInstrumental
+                ? `AI detected instrumental & generated ${song.noteCues?.length || 0} note phrases for “${song.title}”!`
+                : `AI synced ${song.cues?.length || 0} lyric lines & ${song.noteCues?.length || 0} note phrases for “${song.title}”!`,
               songId: song.id,
               song,
               ts: Date.now(),
@@ -2544,9 +3042,10 @@ app.post('/api/extension/send', upload.single('audio'), async (req, res) => {
         kind: 'youtube',
         song,
         reused: Boolean(existing),
-        cueCount: cues.length,
-        fromYouTubeCaptions: cues.length > 0,
-        autoSyncing: needsAiFallback,
+        cueCount: song.cues?.length || 0,
+        noteCount: song.noteCues?.length || 0,
+        fromYouTubeCaptions: false,
+        autoSyncing: needsAiAnalysis,
       });
     }
 
@@ -2561,6 +3060,187 @@ app.post('/api/extension/send', upload.single('audio'), async (req, res) => {
     return res.status(400).json({ error: err?.message || 'Failed to import link from extension.' });
   }
 });
+
+/**
+ * Smart Database-First YouTube Lyric Cascade:
+ *   1) Gold-standard YouTube manual karaoke beats (`yt-karaoke`)
+ *   2) Real lyric databases (LRCLIB + NetEase synced LRC) auto-calibrated to the actual audio intro/offset!
+ *   3) Manual YouTube CC (verified against audio vocal envelope)
+ *   4) YouTube auto-ASR audited by `evaluateCaptionQuality`:
+ *      - `'good'` -> refine cadence beats and use directly
+ *      - `'partial'` -> if DB had verified plain lyrics, align DB lyrics; else keep good ASR + fill missed vocal gaps
+ *      - `'poor'` -> reject ASR! Use DB verified plain lyrics for forced alignment, or chunked AI transcription
+ *   5) Plain verified DB lyrics (LRCLIB plain / Lyrics.ovh) -> guide cues for AI forced alignment (never guesses words!)
+ */
+async function resolveSmartYouTubeLyrics({
+  title = '',
+  artist = '',
+  durationSec = 0,
+  ytInfo = null,
+  audioPath = null,
+  skipCaptions = false,
+} = {}) {
+  if (skipCaptions) {
+    return {
+      cues: [],
+      rawLyrics: '',
+      timingSource: 'none',
+      lyricsOrigin: 'none',
+      syncConfidence: null,
+      sourceLanguage: ytInfo?.sourceLanguage || 'auto',
+      dbSource: '',
+      aiMode: 'none',
+      offsetAppliedMs: 0,
+      qualityReport: null,
+    };
+  }
+
+  const hasAudio = Boolean(audioPath && fs.existsSync(audioPath));
+  const vocalEnv = hasAudio ? await extractAudioVocalEnvelope(audioPath).catch(() => null) : null;
+  const effDur = durationSec || ytInfo?.durationSec || (vocalEnv?.durationMs ? vocalEnv.durationMs / 1000 : 0);
+
+  // 1) Gold-standard manual YouTube karaoke captions (already carry per-syllable beats)
+  if (ytInfo?.hasKaraokeBeats && Array.isArray(ytInfo.cues) && ytInfo.cues.length >= 4) {
+    return {
+      cues: ytInfo.cues,
+      rawLyrics: ytInfo.cues.map((c) => c.text).join('\n'),
+      timingSource: 'yt-karaoke',
+      lyricsOrigin: 'yt:karaoke',
+      syncConfidence: 1,
+      sourceLanguage: ytInfo.sourceLanguage || 'auto',
+      dbSource: '',
+      aiMode: 'none',
+      offsetAppliedMs: 0,
+      qualityReport: { quality: 'good', reason: 'yt-karaoke' },
+    };
+  }
+
+  // 2) Query real lyric databases FIRST (LRCLIB + NetEase synced LRC, Lyrics.ovh plain) so we don't guess!
+  const dbRes = await resolveLocalTrackLyrics({
+    title: title || ytInfo?.title || '',
+    artist: artist || ytInfo?.artist || '',
+    durationSec: effDur,
+  }).catch(() => null);
+
+  if (dbRes?.found && dbRes.synced && Array.isArray(dbRes.cues) && dbRes.cues.length >= 3) {
+    let finalCues = dbRes.cues;
+    let offsetAppliedMs = 0;
+    if (hasAudio && vocalEnv) {
+      const ref = await refineCuesWithAudioCadence(finalCues, audioPath, {
+        env: vocalEnv,
+        autoCalibrateOffset: true,
+        maxOffsetShiftMs: 12000,
+      }).catch(() => null);
+      if (ref?.cues) {
+        finalCues = ref.cues;
+        offsetAppliedMs = ref.offsetAppliedMs || 0;
+      }
+    }
+    return {
+      cues: finalCues,
+      rawLyrics: finalCues.map((c) => c.text).join('\n'),
+      timingSource: dbRes.timingSource || 'lrclib',
+      lyricsOrigin: originFromDbSource(dbRes.source || 'lrclib', { autoAligned: Boolean(offsetAppliedMs) }),
+      syncConfidence: 0.94,
+      sourceLanguage: ytInfo?.sourceLanguage || 'auto',
+      dbSource: dbRes.source || 'lrclib',
+      aiMode: 'none',
+      offsetAppliedMs,
+      qualityReport: { quality: 'good', reason: `db-${dbRes.source || 'lrclib'}` },
+    };
+  }
+
+  // 3) Evaluate YouTube manual or auto-ASR captions against real vocal envelope
+  const ytCues = Array.isArray(ytInfo?.cues) ? ytInfo.cues : [];
+  const isManualYt = ytInfo?.captionTier === 'manual';
+  const qualityReport = evaluateCaptionQuality(ytCues, vocalEnv, effDur);
+
+  if (ytCues.length > 0 && qualityReport.quality === 'good') {
+    let finalCues = ytCues;
+    let offsetAppliedMs = 0;
+    if (hasAudio && vocalEnv) {
+      const ref = await refineCuesWithAudioCadence(finalCues, audioPath, {
+        env: vocalEnv,
+        autoCalibrateOffset: true,
+        maxOffsetShiftMs: 3000,
+      }).catch(() => null);
+      if (ref?.cues) {
+        finalCues = ref.cues;
+        offsetAppliedMs = ref.offsetAppliedMs || 0;
+      }
+    }
+    return {
+      cues: finalCues,
+      rawLyrics: finalCues.map((c) => c.text).join('\n'),
+      timingSource: isManualYt ? 'yt-cc' : 'yt-asr',
+      lyricsOrigin: offsetAppliedMs
+        ? appendAutoAlignOrigin(isManualYt ? 'yt:cc' : 'yt:asr')
+        : isManualYt
+          ? 'yt:cc'
+          : 'yt:asr',
+      syncConfidence: isManualYt ? 0.93 : 0.88,
+      sourceLanguage: ytInfo?.sourceLanguage || 'auto',
+      dbSource: '',
+      aiMode: 'none',
+      offsetAppliedMs,
+      qualityReport,
+    };
+  }
+
+  // 4) Verified plain lyrics from DB beat broken/partial auto-ASR — align real words with AI instead of guessing!
+  if (dbRes?.found && dbRes.rawLyrics && Array.isArray(dbRes.cues) && dbRes.cues.length >= 3) {
+    return {
+      cues: dbRes.cues,
+      rawLyrics: dbRes.rawLyrics,
+      timingSource: 'bpm',
+      lyricsOrigin: originFromDbSource(dbRes.source || 'lrclib-plain'),
+      syncConfidence: null,
+      sourceLanguage: ytInfo?.sourceLanguage || 'auto',
+      dbSource: dbRes.source || 'lrclib-plain',
+      aiMode: 'align',
+      offsetAppliedMs: 0,
+      qualityReport,
+    };
+  }
+
+  // 5) Partial YouTube captions (e.g. ASR got 60% right, skipped a chorus): keep valid lines + recover ONLY missed gaps!
+  if (ytCues.length > 0 && qualityReport.quality === 'partial') {
+    let finalCues = ytCues;
+    if (hasAudio && vocalEnv) {
+      const ref = await refineCuesWithAudioCadence(finalCues, audioPath, {
+        env: vocalEnv,
+        autoCalibrateOffset: false,
+      }).catch(() => null);
+      if (ref?.cues) finalCues = ref.cues;
+    }
+    return {
+      cues: finalCues,
+      rawLyrics: finalCues.map((c) => c.text).join('\n'),
+      timingSource: isManualYt ? 'yt-cc' : 'yt-asr',
+      lyricsOrigin: isManualYt ? 'yt:cc' : 'yt:asr',
+      syncConfidence: 0.72,
+      sourceLanguage: ytInfo?.sourceLanguage || 'auto',
+      dbSource: '',
+      aiMode: 'gap-recover',
+      offsetAppliedMs: 0,
+      qualityReport,
+    };
+  }
+
+  // 6) Captions missing or poor (mostly [Music], sparse, or hallucinated loop): full chunked AI transcription
+  return {
+    cues: [],
+    rawLyrics: '',
+    timingSource: 'none',
+    lyricsOrigin: 'none',
+    syncConfidence: null,
+    sourceLanguage: ytInfo?.sourceLanguage || 'auto',
+    dbSource: '',
+    aiMode: 'transcribe',
+    offsetAppliedMs: 0,
+    qualityReport,
+  };
+}
 
 app.post('/api/songs/import/youtube/preview', async (req, res) => {
   try {
@@ -2629,20 +3309,23 @@ app.post('/api/songs/import/youtube', async (req, res) => {
       }
     }
 
-    let cues = skipCaptions ? [] : info.cues;
-    let sections = [];
-    let rawLyrics = cues.map((c) => c.text).join('\n');
-    let timingSource =
-      cues.length === 0
-        ? 'none'
-        : info.hasKaraokeBeats
-          ? 'yt-karaoke'
-          : info.captionTier === 'asr'
-            ? 'yt-asr'
-            : 'yt-cc';
+    const finalAudioFile = dlAudio?.fileName || (hasExistingAudio ? existing.audioFile : '');
+    const finalAudioMime = dlAudio?.mimeType || (hasExistingAudio ? existing.audioMime : '');
+    const finalAudioSource = dlAudio ? 'yt-download' : (hasExistingAudio ? (existing.audioSource || 'yt-download') : '');
+    const resolvedYtAudioPath = finalAudioFile ? getMediaFilePath(songId, finalAudioFile) : null;
 
+    let cues = [];
+    let sections = [];
+    let rawLyrics = '';
+    let timingSource = 'none';
     let styleTags = req.body?.styleTags?.trim() || info.styleTags;
-    let bpm = null;
+    let bpm = existing?.bpm || null;
+    const keepExistingAi =
+      !overrideLyrics &&
+      existing &&
+      ['ai-word', 'ai-line', 'ai-youtube', 'ai-instrumental', 'manual'].includes(existing.timingSource) &&
+      ((existing.cues?.length || 0) > 0 || (existing.noteCues?.length || 0) > 0);
+
     if (overrideLyrics) {
       const parsed = parseLyricBlock(overrideLyrics, {
         title: info.title,
@@ -2656,6 +3339,10 @@ app.post('/api/songs/import/youtube', async (req, res) => {
       styleTags = parsed.styleTags;
       bpm = parsed.bpm;
       timingSource = 'bpm';
+    } else if (keepExistingAi) {
+      cues = existing.cues || [];
+      rawLyrics = existing.rawLyrics || '';
+      timingSource = existing.timingSource;
     }
 
     const mood = inferMood({
@@ -2665,28 +3352,7 @@ app.post('/api/songs/import/youtube', async (req, res) => {
       bpm,
     });
 
-    // Honor native styled karaoke highlight color if video came with SRV3/json3 karaoke palette!
-    if (info.nativePalette?.litColor && /^#[0-9a-fA-F]{6}$/.test(info.nativePalette.litColor)) {
-      mood.palette.lit = info.nativePalette.litColor;
-      mood.palette.accent = info.nativePalette.litColor;
-      mood.palette.glow = hexToRgba(info.nativePalette.litColor, 0.62);
-      mood.palette.accentSoft = hexToRgba(info.nativePalette.litColor, 0.24);
-    }
-
-    const tracks = { ...(existing?.tracks || {}) };
-    if (!skipCaptions) {
-      if (info.englishTrackMap && !overrideLyrics && !tracks.english) {
-        tracks.english = info.englishTrackMap;
-      } else if (info.sourceLanguage.toLowerCase().startsWith('en') && cues.length > 0 && !tracks.english) {
-        const enSelf = {};
-        for (const c of cues) enSelf[c.id] = c.text;
-        tracks.english = enSelf;
-      }
-    }
-
-    const finalAudioFile = dlAudio?.fileName || (hasExistingAudio ? existing.audioFile : '');
-    const finalAudioMime = dlAudio?.mimeType || (hasExistingAudio ? existing.audioMime : '');
-    const finalAudioSource = dlAudio ? 'yt-download' : (hasExistingAudio ? (existing.audioSource || 'yt-download') : '');
+    const tracks = keepExistingAi ? { ...(existing?.tracks || {}) } : {};
 
     let song = upsertSong({
       id: songId,
@@ -2713,13 +3379,20 @@ app.post('/api/songs/import/youtube', async (req, res) => {
       rawLyrics,
       sections,
       cues,
+      noteCues: keepExistingAi ? existing.noteCues || [] : [],
+      musicalKey: keepExistingAi ? existing.musicalKey || '' : '',
+      isInstrumental: keepExistingAi ? Boolean(existing.isInstrumental) : false,
       tracks,
-      sourceLanguage: info.sourceLanguage,
-      captionTier: info.captionTier,
-      selectedTrackLang: info.selectedTrackLang,
-      availableCaptions: info.availableCaptions,
+      sourceLanguage: keepExistingAi ? existing.sourceLanguage || 'auto' : 'auto',
       timingSource,
-      syncConfidence: !overrideLyrics && cues.length > 0 ? (info.hasKaraokeBeats ? 1 : 0.92) : null,
+      ...buildLyricsMeta({
+        origin: overrideLyrics
+          ? 'manual:paste'
+          : keepExistingAi
+            ? existing.lyricsOrigin || 'ai:word'
+            : 'none',
+      }),
+      syncConfidence: keepExistingAi ? existing.syncConfidence : null,
       syncOffsetMs: existing?.syncOffsetMs || 0,
       mood,
       favorite: existing?.favorite || false,
@@ -2733,6 +3406,54 @@ app.post('/api/songs/import/youtube', async (req, res) => {
       }).catch(() => null);
       if (mr?.song) song = mr.song;
       if (mr?.musicMirror?.filePath) musicPath = mr.musicMirror.filePath;
+    }
+
+    // Pure AI-first analysis on import (when API key is available & not already AI-analyzed)
+    const shouldAutoAi =
+      req.body?.autoSync !== false &&
+      req.body?.autoSync !== 'false' &&
+      !skipCaptions &&
+      !keepExistingAi &&
+      Boolean(resolveApiKey());
+
+    if (shouldAutoAi) {
+      const apiKey = resolveApiKey();
+      const st = readSettings();
+      const resolvedAudio = song.audioFile ? getMediaFilePath(song.id, song.audioFile) : null;
+      try {
+        if (resolvedAudio && fs.existsSync(resolvedAudio)) {
+          const syncRes = await syncLyricsWithAudio({
+            apiKey,
+            model: st.model,
+            audioPath: resolvedAudio,
+            mimeType: song.audioMime,
+            cues: overrideLyrics ? song.cues : [],
+            durationSec: song.durationSec,
+            title: song.title,
+            styleTags: song.styleTags,
+            includeNotes: true,
+          });
+          song = updateSong(song.id, buildAiSyncSongPatch(song, syncRes)) || song;
+        } else {
+          const tr = await transcribeYouTubeAudio({
+            apiKey,
+            model: st.model,
+            videoId: song.youtubeId,
+            videoTitle: song.title,
+            durationSec: song.durationSec,
+          });
+          const patch = buildAiSyncSongPatch(song, {
+            ...tr,
+            timingSource: tr.isInstrumental ? 'ai-instrumental' : 'ai-youtube',
+            confidence: 0.85,
+          });
+          if (Object.keys(tr.englishMap || {}).length > 0) patch.tracks.english = tr.englishMap;
+          if (Object.keys(tr.phoneticMap || {}).length > 0) patch.tracks.phonetic = tr.phoneticMap;
+          song = updateSong(song.id, patch) || song;
+        }
+      } catch (aiErr) {
+        console.warn('[LyricStage] YouTube import AI analysis skipped:', aiErr?.message || aiErr);
+      }
     }
 
     if (Array.isArray(song.cues) && song.cues.length > 0) {
@@ -2941,42 +3662,20 @@ app.post(
         ? path.basename(audioFile.originalname, path.extname(audioFile.originalname))
         : '';
 
-      // If an audio file was attached without pasted lyrics, automatically check
-      // embedded ID3/FLAC tags and free LRCLIB synced lyrics!
-      let autoLyricsResult = null;
-      if (savedAudio && !rawLyrics) {
-        const audioPath = getMediaFilePath(songId, savedAudio.fileName);
-        autoLyricsResult = await resolveLocalTrackLyrics({
-          filePath: audioPath,
-          title: req.body?.title?.trim() || defaultTitleFromFile,
-          artist: req.body?.artist?.trim() || '',
-          durationSec,
-        }).catch(() => null);
-      }
-
-      const resolvedTitle =
-        req.body?.title?.trim() || autoLyricsResult?.title || defaultTitleFromFile || undefined;
-      const resolvedArtist = req.body?.artist?.trim() || autoLyricsResult?.artist || '';
-      const resolvedRawLyrics = rawLyrics || autoLyricsResult?.rawLyrics || '';
+      const resolvedTitle = req.body?.title?.trim() || defaultTitleFromFile || undefined;
+      const resolvedArtist = req.body?.artist?.trim() || '';
+      const resolvedRawLyrics = rawLyrics;
 
       const parsed = parseLyricBlock(resolvedRawLyrics, {
         title: resolvedTitle,
         artist: resolvedArtist,
         styleTags: req.body?.styleTags?.trim() || '',
         bpm: bpmOverride,
-        durationSec: durationSec || autoLyricsResult?.durationSec || 0,
+        durationSec,
       });
 
-      const finalCues =
-        autoLyricsResult?.found && autoLyricsResult.synced && autoLyricsResult.cues?.length > 0
-          ? autoLyricsResult.cues
-          : parsed.cues;
-      const finalTimingSource =
-        autoLyricsResult?.found && autoLyricsResult.synced && autoLyricsResult.cues?.length > 0
-          ? autoLyricsResult.timingSource
-          : parsed.cues.length > 0
-            ? 'bpm'
-            : 'none';
+      const finalCues = parsed.cues;
+      const finalTimingSource = parsed.cues.length > 0 ? 'bpm' : 'none';
 
       const mood = inferMood({
         title: parsed.title,
@@ -2999,17 +3698,23 @@ app.post(
         coverFile: savedCover?.fileName || '',
         coverUrl: savedCover ? mediaUrl(songId, savedCover.fileName) : '',
         avatarUrl: '',
-        durationSec: parsed.durationSec || autoLyricsResult?.durationSec || 0,
+        durationSec: parsed.durationSec || 0,
         bpm: parsed.bpm,
         styleTags: parsed.styleTags,
         displayTags: parsed.displayTags,
         rawLyrics: parsed.rawLyrics,
         sections: parsed.sections,
         cues: finalCues,
+        noteCues: [],
+        musicalKey: '',
+        isInstrumental: false,
         tracks: {},
         sourceLanguage: 'auto',
         timingSource: finalTimingSource,
-        syncConfidence: autoLyricsResult?.synced ? 0.92 : null,
+        ...buildLyricsMeta({
+          origin: parsed.cues.length > 0 ? 'manual:paste' : 'none',
+        }),
+        syncConfidence: null,
         syncOffsetMs: 0,
         mood,
         favorite: false,
@@ -3039,148 +3744,79 @@ app.post(
 );
 
 // ---------------------------------------------------------------------------
-// Gemini AI Endpoints: Audio Word-Sync, Translation / Phonetic, AI Mood Theme
+// Gemini AI Endpoints: Audio Lyrics + Sound Tracking + Musical Notes, Translation & Mood
 // ---------------------------------------------------------------------------
 
 app.post('/api/songs/:id/sync', async (req, res) => {
+  const songId = req.params.id;
+  if (_activeAiSongJobs.has(songId)) {
+    return res.status(409).json({ error: 'AI analysis is already running for this song.' });
+  }
+  _activeAiSongJobs.add(songId);
   try {
-    const song = getSong(req.params.id);
+    const song = getSong(songId);
     if (!song) return res.status(404).json({ error: 'Song not found.' });
 
     const settings = readSettings();
     const apiKey = resolveApiKey(req.body?.apiKey);
     const model = req.body?.model || settings.model;
 
-    // YouTube track -> ALWAYS pull native YouTube subtitles first (manual -> auto-ASR)
-    // unless forceAi=true, even when audio-only file is already downloaded locally!
-    if (song.source === 'youtube' && song.youtubeId) {
-      const forceAi = Boolean(req.body?.forceAi);
-      const captionLang = String(req.body?.captionLang || 'auto');
-
-      if (!forceAi) {
-        try {
-          const info = await inspectYouTubeVideo(song.sourceUrl || song.youtubeId, captionLang);
-          const ytCaptionsUsable =
-            info.cues &&
-            info.cues.length > 0 &&
-            (!apiKey || !isSparseOrNonVocalCaptions(info.cues, info.durationSec || song.durationSec));
-          if (ytCaptionsUsable) {
-            const timingSource = info.hasKaraokeBeats
-              ? 'yt-karaoke'
-              : info.captionTier === 'asr'
-                ? 'yt-asr'
-                : 'yt-cc';
-            const sameTexts =
-              Array.isArray(song.cues) &&
-              song.cues.length === info.cues.length &&
-              song.cues.every((c, i) => String(c.text || '').trim() === String(info.cues[i]?.text || '').trim());
-            const nextTracks = sameTexts ? { ...(song.tracks || {}) } : {};
-            if (info.englishTrackMap && !nextTracks.english) {
-              nextTracks.english = info.englishTrackMap;
-            } else if ((info.sourceLanguage || '').toLowerCase().startsWith('en') && !nextTracks.english) {
-              const enSelf = {};
-              for (const c of info.cues) enSelf[c.id] = c.text;
-              nextTracks.english = enSelf;
-            }
-
-            let finalCues = info.cues;
-            const localYtAudio = song.audioFile ? getMediaFilePath(song.id, song.audioFile) : null;
-            if (timingSource !== 'yt-karaoke' && localYtAudio && fs.existsSync(localYtAudio)) {
-              const ref = await refineCuesWithAudioCadence(finalCues, localYtAudio).catch(() => null);
-              if (ref?.cues) finalCues = ref.cues;
-            }
-
-            const updated = updateSong(song.id, {
-              cues: finalCues,
-              rawLyrics: finalCues.map((c) => c.text).join('\n'),
-              tracks: nextTracks,
-              sourceLanguage: info.sourceLanguage,
-              captionTier: info.captionTier,
-              selectedTrackLang: info.selectedTrackLang,
-              availableCaptions: info.availableCaptions,
-              durationSec: info.durationSec || song.durationSec,
-              timingSource,
-              syncConfidence: info.hasKaraokeBeats ? 1 : 0.92,
-              syncModel: '',
-            });
-            return res.json({
-              song: updated,
-              meta: {
-                timingSource,
-                fromYouTubeCaptions: true,
-                captionTier: info.captionTier,
-                selectedLang: info.selectedTrackLang,
-                cueCount: info.cues.length,
-              },
-            });
-          }
-        } catch (capErr) {
-          console.warn('[LyricStage] YouTube caption lookup failed, falling back to AI:', capErr?.message);
-        }
-      }
-
-      if (!apiKey) {
-        return res.status(400).json({
-          code: 'NO_KEY',
-          error: 'No YouTube subtitles were found for this video. Add your Gemini API key in Settings to scan vocals with AI.',
-        });
-      }
-
-      // If audio-only file isn't downloaded yet, fall back to direct YT audio chunk transcription;
-      // otherwise continue into local audio word-level Gemini sync below!
-      const localYtAudio = song.audioFile ? getMediaFilePath(song.id, song.audioFile) : null;
-      if (!localYtAudio || !fs.existsSync(localYtAudio)) {
-        const result = await transcribeYouTubeAudio({
-          apiKey,
-          model,
-          videoId: song.youtubeId,
-          videoTitle: song.title,
-          durationSec: song.durationSec,
-        });
-
-        const nextTracks = { ...(song.tracks || {}) };
-        if (Object.keys(result.englishMap).length > 0) nextTracks.english = result.englishMap;
-        if (Object.keys(result.phoneticMap).length > 0) nextTracks.phonetic = result.phoneticMap;
-
-        const updated = updateSong(song.id, {
-          cues: result.cues,
-          rawLyrics: result.cues.map((c) => c.text).join('\n'),
-          tracks: nextTracks,
-          sourceLanguage: result.sourceLanguage,
-          timingSource: 'ai-youtube',
-          syncConfidence: 0.82,
-          syncModel: result.modelUsed,
-        });
-        return res.json({
-          song: updated,
-          meta: { modelUsed: result.modelUsed, timingSource: 'ai-youtube', fromYouTubeCaptions: false },
-        });
-      }
-    }
-
     if (!apiKey) {
       return res.status(400).json({
         code: 'NO_KEY',
-        error: 'Add your Gemini API key in Settings to enable AI vocal sync.',
+        error: 'Add your Gemini API key in Settings to analyze audio, lyrics, and musical notes with AI.',
       });
     }
 
-    // Suno / Local audio -> gemini-3.5-transcribe word-level timestamps + DP alignment!
     const audioPath = song.audioFile ? getMediaFilePath(song.id, song.audioFile) : null;
-    if (!audioPath || !fs.existsSync(audioPath)) {
-      return res.status(400).json({
-        error: 'Attach an audio file first (MP3/M4A/WAV) to auto-sync lyrics with AI.',
+    const hasLocalAudio = Boolean(audioPath && fs.existsSync(audioPath));
+
+    // YouTube song without local audio yet -> Gemini listens directly to the YouTube video!
+    if (!hasLocalAudio && song.source === 'youtube' && song.youtubeId) {
+      const tr = await transcribeYouTubeAudio({
+        apiKey,
+        model,
+        videoId: song.youtubeId,
+        videoTitle: song.title,
+        durationSec: song.durationSec,
+      });
+      const patch = buildAiSyncSongPatch(song, {
+        ...tr,
+        timingSource: tr.isInstrumental ? 'ai-instrumental' : 'ai-youtube',
+        confidence: 0.85,
+      });
+      if (Object.keys(tr.englishMap || {}).length > 0) patch.tracks.english = tr.englishMap;
+      if (Object.keys(tr.phoneticMap || {}).length > 0) patch.tracks.phonetic = tr.phoneticMap;
+      const updated = updateSong(song.id, patch);
+      return res.json({
+        song: updated,
+        meta: {
+          modelUsed: tr.modelUsed,
+          timingSource: updated.timingSource,
+          isInstrumental: updated.isInstrumental,
+          cueCount: updated.cues?.length || 0,
+          noteCount: updated.noteCues?.length || 0,
+          musicalKey: updated.musicalKey || '',
+        },
       });
     }
 
-    const cuesAreWeak = isSparseOrNonVocalCaptions(song.cues, song.durationSec);
-    const inputCues = cuesAreWeak ? [] : (song.cues || []);
-    const hasTrustedLineGuides = Boolean(
-      inputCues.length > 0 &&
-        song.timingSource &&
-        song.timingSource !== 'bpm' &&
-        song.timingSource !== 'none'
-    );
+    if (!hasLocalAudio) {
+      return res.status(400).json({
+        error: 'Attach or download audio first (MP3/M4A/WAV) so Gemini AI can listen and track lyrics & notes.',
+      });
+    }
+
+    // Pure AI listening directly on the actual audio file!
+    // Only use existing lyrics as guide when the user explicitly pasted/edited them (`preserveUserLyrics: true` or pasted/Suno BPM sheet);
+    // on force re-sync or YouTube/Local tracks, transcribe fresh directly from audio so wrong lyrics are completely fixed!
+    const useExistingAsGuide =
+      req.body?.preserveUserLyrics === true ||
+      (!req.body?.ignoreExistingLyrics &&
+        (song.source === 'paste' ||
+          (song.source === 'suno' && Array.isArray(song.cues) && song.cues.length > 0 && song.timingSource === 'bpm')));
+    const inputCues = useExistingAsGuide && Array.isArray(song.cues) ? song.cues : [];
+
     const result = await syncLyricsWithAudio({
       apiKey,
       model,
@@ -3191,47 +3827,115 @@ app.post('/api/songs/:id/sync', async (req, res) => {
       title: song.title,
       styleTags: song.styleTags,
       sourceLanguage: song.sourceLanguage,
-      trustGuideWindows: hasTrustedLineGuides,
+      trustGuideWindows: false,
+      includeNotes: req.body?.includeNotes !== false,
     });
 
-    const patch = {
-      cues: result.cues,
-      timingSource: result.timingSource,
-      syncConfidence: result.confidence,
-      syncModel: result.modelUsed,
-    };
-    if (cuesAreWeak && result.cues.length > 0) {
-      patch.rawLyrics = result.cues.map((c) => c.text).join('\n');
-      patch.tracks = {};
-    }
-    if (result.sourceLanguage && result.sourceLanguage !== 'auto') {
-      patch.sourceLanguage = result.sourceLanguage;
-    }
-    if (!song.rawLyrics && result.cues.length > 0) {
-      patch.rawLyrics = result.cues.map((c) => c.text).join('\n');
-    }
-
+    const patch = buildAiSyncSongPatch(song, result);
     const updated = updateSong(song.id, patch);
     res.json({
       song: updated,
       meta: {
         modelUsed: result.modelUsed,
-        timingSource: result.timingSource,
+        timingSource: updated.timingSource,
         confidence: result.confidence,
-        matchedCount: result.matchedCount,
-        totalCount: result.totalCount,
+        isInstrumental: updated.isInstrumental,
+        cueCount: updated.cues?.length || 0,
+        noteCount: updated.noteCues?.length || 0,
+        musicalKey: updated.musicalKey || '',
         recoveredGapLines: result.recoveredGapLines || 0,
       },
     });
   } catch (err) {
     res.status(err?.code === 'NO_KEY' ? 400 : 500).json({
-      error: err?.message || 'AI vocal sync failed.',
+      error: err?.message || 'AI audio sync failed.',
       code: err?.code || 'SYNC_ERROR',
     });
+  } finally {
+    _activeAiSongJobs.delete(songId);
   }
 });
 
-// Offline Audio Vocal-Cadence Refinement (FFmpeg, zero API cost — persists refined beats for PC & synced Android!)
+// Pure AI Musical Notes Generation (generates synced melody notes, chords, instruments & key from audio!)
+app.post('/api/songs/:id/generate-notes', async (req, res) => {
+  const songId = req.params.id;
+  if (_activeAiSongJobs.has(songId)) {
+    return res.status(409).json({ error: 'AI analysis is already running for this song.' });
+  }
+  _activeAiSongJobs.add(songId);
+  try {
+    const song = getSong(songId);
+    if (!song) return res.status(404).json({ error: 'Song not found.' });
+
+    const settings = readSettings();
+    const apiKey = resolveApiKey(req.body?.apiKey);
+    const model = req.body?.model || settings.model;
+    if (!apiKey) {
+      return res.status(400).json({
+        code: 'NO_KEY',
+        error: 'Add your Gemini API key in Settings to generate musical notes with AI.',
+      });
+    }
+
+    const audioPath = song.audioFile ? getMediaFilePath(song.id, song.audioFile) : '';
+    const hasLocalAudio = Boolean(audioPath && fs.existsSync(audioPath));
+    const videoId = !hasLocalAudio && song.source === 'youtube' ? song.youtubeId : '';
+
+    if (!hasLocalAudio && !videoId) {
+      return res.status(400).json({
+        error: 'Attach or download audio first to generate musical notes with AI.',
+      });
+    }
+
+    const result = await generateNotesWithAi({
+      apiKey,
+      model,
+      audioPath: hasLocalAudio ? audioPath : '',
+      mimeType: song.audioMime,
+      videoId,
+      durationSec: song.durationSec || 0,
+      title: song.title,
+      styleTags: song.styleTags,
+    });
+
+    const hasLyrics = Array.isArray(song.cues) && song.cues.length > 0;
+    const patch = {
+      noteCues: result.noteCues,
+      notesModel: result.modelUsed,
+      notesUpdatedAt: Date.now(),
+      ...(result.musicalKey ? { musicalKey: result.musicalKey } : {}),
+      ...(result.bpm ? { bpm: result.bpm } : {}),
+      ...(!hasLyrics && result.isInstrumental
+        ? {
+            isInstrumental: true,
+            timingSource: 'ai-instrumental',
+            ...buildLyricsMeta({ origin: 'ai:instrumental' }),
+          }
+        : {}),
+    };
+    const updated = updateSong(song.id, patch);
+    res.json({
+      ok: true,
+      song: updated,
+      meta: {
+        modelUsed: result.modelUsed,
+        noteCount: updated.noteCues?.length || 0,
+        musicalKey: updated.musicalKey || '',
+        bpm: updated.bpm || null,
+        isInstrumental: Boolean(updated.isInstrumental),
+      },
+    });
+  } catch (err) {
+    res.status(err?.code === 'NO_KEY' ? 400 : 500).json({
+      error: err?.message || 'AI musical note generation failed.',
+      code: err?.code || 'NOTES_ERROR',
+    });
+  } finally {
+    _activeAiSongJobs.delete(songId);
+  }
+});
+
+// Offline Audio Vocal-Cadence Refinement & Auto Global Offset Calibration (FFmpeg, zero API cost — persists for PC & synced Android!)
 app.post('/api/songs/:id/audio-cadence', async (req, res) => {
   try {
     const song = getSong(req.params.id);
@@ -3243,13 +3947,52 @@ app.post('/api/songs/:id/audio-cadence', async (req, res) => {
     if (!Array.isArray(song.cues) || song.cues.length === 0) {
       return res.status(400).json({ error: 'This song has no lyric cues yet.' });
     }
-    const { cues, refinedCount } = await refineCuesWithAudioCadence(song.cues, audioPath, {
-      overwriteExistingBeats: Boolean(req.body?.force),
-    });
-    const updated = updateSong(song.id, { cues });
-    res.json({ ok: true, refinedCount, song: updated });
+    const { cues, refinedCount, offsetAppliedMs, offsetConfidence } = await refineCuesWithAudioCadence(
+      song.cues,
+      audioPath,
+      {
+        overwriteExistingBeats: Boolean(req.body?.force),
+        autoCalibrateOffset: Boolean(req.body?.autoCalibrateOffset),
+        maxOffsetShiftMs: Number(req.body?.maxOffsetShiftMs) || 8000,
+      }
+    );
+    const updated = updateSong(song.id, { cues }, { touchUpdatedAt: false });
+    res.json({ ok: true, refinedCount, offsetAppliedMs, offsetConfidence, song: updated });
   } catch (err) {
     res.status(500).json({ error: err?.message || 'Audio cadence analysis failed.' });
+  }
+});
+
+// 1-Click Free Auto-Align: automatically detects global timing lag/lead AND refines color sweep pace against vocals!
+app.post('/api/songs/:id/auto-align', async (req, res) => {
+  try {
+    const song = getSong(req.params.id);
+    if (!song) return res.status(404).json({ error: 'Song not found.' });
+    const audioPath = song.audioFile ? getMediaFilePath(song.id, song.audioFile) : null;
+    if (!audioPath || !fs.existsSync(audioPath)) {
+      return res.status(400).json({ error: 'Attach or download audio first to auto-align lyric timing.' });
+    }
+    if (!Array.isArray(song.cues) || song.cues.length === 0) {
+      return res.status(400).json({ error: 'This song has no lyric cues yet.' });
+    }
+    const maxShift = Math.max(2000, Math.min(15000, Number(req.body?.maxShiftMs) || 10000));
+    const { cues, refinedCount, offsetAppliedMs, offsetConfidence } = await refineCuesWithAudioCadence(
+      song.cues,
+      audioPath,
+      {
+        overwriteExistingBeats: true,
+        autoCalibrateOffset: true,
+        maxOffsetShiftMs: maxShift,
+      }
+    );
+    const updated = updateSong(song.id, {
+      cues,
+      syncOffsetMs: 0,
+      ...buildLyricsMeta({ origin: appendAutoAlignOrigin(inferLyricsOrigin(song)) }),
+    });
+    res.json({ ok: true, refinedCount, offsetAppliedMs, offsetConfidence, song: updated });
+  } catch (err) {
+    res.status(500).json({ error: err?.message || 'Auto-align failed.' });
   }
 });
 
@@ -3270,15 +4013,33 @@ app.post('/api/songs/:id/fetch-lyrics', async (req, res) => {
 
     if (!result || !result.found || (!result.cues?.length && !result.rawLyrics)) {
       return res.status(404).json({
-        error: 'No embedded ID3 lyrics or LRCLIB match found for this track.',
+        error: 'No embedded ID3 lyrics or database match (LRCLIB / NetEase / Lyrics.ovh) found for this track.',
       });
+    }
+
+    let finalCues = result.cues;
+    let offsetAppliedMs = 0;
+    if (result.synced && audioPath && fs.existsSync(audioPath)) {
+      const ref = await refineCuesWithAudioCadence(finalCues, audioPath, {
+        overwriteExistingBeats: true,
+        autoCalibrateOffset: true,
+        maxOffsetShiftMs: 12000,
+      }).catch(() => null);
+      if (ref?.cues) {
+        finalCues = ref.cues;
+        offsetAppliedMs = ref.offsetAppliedMs || 0;
+      }
     }
 
     const patch = {
       rawLyrics: result.rawLyrics,
-      cues: result.cues,
+      cues: finalCues,
       timingSource: result.timingSource,
-      syncConfidence: result.synced ? 0.92 : null,
+      ...buildLyricsMeta({
+        origin: originFromDbSource(result.source, { autoAligned: Boolean(offsetAppliedMs) }),
+      }),
+      syncConfidence: result.synced ? 0.94 : null,
+      syncOffsetMs: 0,
       tracks: {},
     };
     if (result.durationSec > 0 && !(song.durationSec > 0)) {
@@ -3286,7 +4047,7 @@ app.post('/api/songs/:id/fetch-lyrics', async (req, res) => {
     }
     if (
       result.artist &&
-      (!song.artist || /^(local track|custom track|unknown)$/i.test(song.artist.trim()))
+      (!song.artist || /^(local track|custom track|unknown|youtube)$/i.test(song.artist.trim()))
     ) {
       patch.artist = result.artist;
     }
@@ -3299,6 +4060,7 @@ app.post('/api/songs/:id/fetch-lyrics', async (req, res) => {
       ok: true,
       source: result.source,
       synced: result.synced,
+      offsetAppliedMs,
       song: updated,
     });
   } catch (err) {
@@ -3548,6 +4310,195 @@ app.post('/api/sync/pair/redeem', (req, res) => {
 app.delete('/api/sync/devices/:deviceId', requireLocalOnly, (req, res) => {
   const ok = revokePairedDevice(req.params.deviceId);
   res.json({ ok, pairedDevices: listPairedDevices() });
+});
+
+// Authenticated Paired-Phone Remote Control, 1-Tap Handoff & LAN Turbo Video Clip Render
+app.get('/api/sync/remote/state', requireSyncAuth, (_req, res) => {
+  const st = readSettings();
+  res.json({
+    ok: true,
+    deviceName: st.syncDeviceName || os.hostname() || 'LyricStage PC',
+    hasFfmpeg: Boolean(findFfmpegBinary()),
+    sseClients: _sseClients.size,
+    state: _latestRemoteState,
+  });
+});
+
+app.post('/api/sync/remote/command', requireSyncAuth, (req, res) => {
+  const cmd = req.body || {};
+  if (!cmd.command) return res.status(400).json({ error: 'Missing command.' });
+  if (['handoffLoad', 'playSong', 'play', 'togglePlay'].includes(String(cmd.command))) {
+    globalThis.__lyricstageOnRemoteHandoff?.();
+  }
+  broadcastSse('command', { ...cmd, fromPhone: true, ts: Date.now() });
+  res.json({ ok: true, sseClients: _sseClients.size });
+});
+
+// Bulletproof "Send Phone -> PC" handoff:
+// Accepts the full portable song metadata (so PC NEVER 404s on a phone-only song!),
+// merges it immediately, checks whether audio needs uploading from phone, wakes Electron,
+// and dispatches `handoffLoad` to the active PC UI!
+app.post('/api/sync/remote/handoff', requireSyncAuth, (req, res) => {
+  try {
+    const body = req.body || {};
+    const incomingSong = body.song && typeof body.song === 'object' ? body.song : null;
+    let resolvedId = String(body.songId || incomingSong?.id || '').trim();
+    if (!resolvedId) {
+      return res.status(400).json({ error: 'Missing songId for handoff.' });
+    }
+
+    let existing = getSong(resolvedId);
+    if (!existing && incomingSong?.externalId && (incomingSong.source === 'youtube' || incomingSong.source === 'suno')) {
+      existing = findSongByExternalId(incomingSong.source, incomingSong.externalId);
+      if (existing) resolvedId = existing.id;
+    }
+
+    let mergedNow = false;
+    if (incomingSong && incomingSong.title) {
+      const mRes = mergeSyncState({
+        songs: [{ ...incomingSong, id: existing ? existing.id : resolvedId }],
+        playlists: [],
+        deletedSongs: {},
+        deletedPlaylists: {},
+      });
+      mergedNow = Boolean(mRes.changed);
+      existing =
+        getSong(resolvedId) ||
+        (incomingSong.externalId
+          ? findSongByExternalId(incomingSong.source, incomingSong.externalId)
+          : null);
+      if (existing) resolvedId = existing.id;
+    }
+
+    if (!existing) {
+      return res.status(404).json({
+        error: 'Song not found on PC yet. Include song payload or sync once.',
+      });
+    }
+
+    const audioPath = existing.audioFile ? getMediaFilePath(existing.id, existing.audioFile) : null;
+    const hasAudioOnPc = Boolean(audioPath && fs.existsSync(audioPath) && fs.statSync(audioPath).size > 1024);
+    const deferPlay = Boolean(body.deferPlay);
+
+    if (mergedNow) {
+      broadcastSse('library_changed', { reason: 'phone_handoff', songId: resolvedId, ts: Date.now() });
+    }
+
+    globalThis.__lyricstageOnRemoteHandoff?.();
+
+    if (!deferPlay) {
+      broadcastSse('command', {
+        command: 'handoffLoad',
+        songId: resolvedId,
+        startSec: Math.max(0, Number(body.startSec) || 0),
+        queueIds: Array.isArray(body.queueIds) ? body.queueIds : [],
+        queueIndex: Number(body.queueIndex) || 0,
+        shuffle: typeof body.shuffle === 'boolean' ? body.shuffle : undefined,
+        repeatMode: typeof body.repeatMode === 'string' ? body.repeatMode : undefined,
+        autoPlay: body.autoPlay !== false,
+        fromPhone: true,
+        ts: Date.now(),
+      });
+    }
+
+    res.json({
+      ok: true,
+      resolvedSongId: resolvedId,
+      hasAudioOnPc,
+      needsAudioUpload: !hasAudioOnPc,
+      sseClients: _sseClients.size,
+      mergedNow,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err?.message || 'Handoff to PC failed.' });
+  }
+});
+
+app.post('/api/sync/songs/:id/rescan-lyrics', requireSyncAuth, async (req, res) => {
+  const mode = RESCAN_MODES.includes(String(req.body?.mode || ''))
+    ? String(req.body.mode)
+    : 'ai_full';
+  const outcome = await rescanSongWithLatestEngine(req.params.id, {
+    mode,
+    markAuditedAsCurrent: true,
+  });
+  if (!outcome.ok && outcome.detail === 'Song not found.') {
+    return res.status(404).json({ error: 'Song not found on PC.' });
+  }
+  if (outcome.status === 'upgraded' || outcome.status === 'realigned') {
+    broadcastSse('library_changed', {
+      reason: 'phone_pc_rescan',
+      songId: req.params.id,
+      ts: Date.now(),
+    });
+    scheduleAutoCloudSync(notifyLibrarySynced, 400);
+  }
+  res.json({
+    ...outcome,
+    song: outcome.song ? stripSongForPortableSync(outcome.song) : null,
+  });
+});
+
+app.post('/api/sync/songs/:id/export-video', requireSyncAuth, async (req, res) => {
+  const song = getSong(req.params.id);
+  if (!song) return res.status(404).json({ error: 'Song not found on PC.' });
+
+  const aspect = String(req.body?.aspect || '9:16');
+  const track = String(req.body?.track || 'original');
+  const secondary = String(req.body?.secondary || 'none');
+  const audioSource = String(req.body?.audioSource || 'original');
+  const trimStartSec = Number(req.body?.trimStartSec) || 0;
+  const trimEndSec = req.body?.trimEndSec != null ? Number(req.body.trimEndSec) : null;
+
+  let audioPath = null;
+  if (audioSource === 'instrumental' && song.stems?.instrumentalFile) {
+    audioPath = getMediaFilePath(song.id, song.stems.instrumentalFile);
+  }
+  if (!audioPath || !fs.existsSync(audioPath)) {
+    audioPath = song.audioFile ? getMediaFilePath(song.id, song.audioFile) : null;
+  }
+  if (!audioPath || !fs.existsSync(audioPath)) {
+    return res.status(400).json({ error: 'PC does not have the audio file for this song yet.' });
+  }
+  let coverPath = song.coverFile ? getMediaFilePath(song.id, song.coverFile) : null;
+  if (coverPath && !fs.existsSync(coverPath)) coverPath = null;
+
+  const ac = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) ac.abort();
+  });
+
+  try {
+    const rendered = await renderSongLyricVideo({
+      song,
+      audioPath,
+      coverPath,
+      aspect,
+      track,
+      secondary,
+      trimStartSec,
+      trimEndSec,
+      signal: ac.signal,
+      onProgress: (evt) => broadcastSse('video_export_progress', { songId: song.id, fromPhone: true, ...evt }),
+    });
+    const aspectTag = rendered.spec.id.replace(':', 'x');
+    const fileName = safeDownloadFilename(`${song.title || 'karaoke'}-${aspectTag}`, 'mp4');
+    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    const stream = fs.createReadStream(rendered.outputPath);
+    stream.on('close', () => rendered.cleanup());
+    stream.on('error', () => {
+      rendered.cleanup();
+      if (!res.headersSent) res.status(500).end();
+    });
+    res.on('close', () => rendered.cleanup());
+    stream.pipe(res);
+  } catch (err) {
+    if (err?.code === 'ABORTED') return;
+    res.status(err?.code === 'FFMPEG_NOT_FOUND' ? 400 : 500).json({
+      error: err?.message || 'Could not render lyric video on PC.',
+    });
+  }
 });
 
 app.get('/api/sync/config', requireSyncAuth, (_req, res) => {

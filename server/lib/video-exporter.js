@@ -6,12 +6,49 @@
  * and AAC audio from either the original mix or cached AI instrumental stem.
  */
 
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { exportSongAss } from './subtitle-io.js';
 import { findFfmpegBinary } from './youtube-extractor.js';
+
+let _cachedHwEncoder = undefined;
+
+/**
+ * Probes FFmpeg once for available GPU hardware H.264 encoders (NVENC, AMF, QSV, MediaFoundation,
+ * VideoToolbox, VAAPI) so renders use GPU first and fall back cleanly to CPU `libx264` only when needed.
+ */
+export function detectHardwareH264Encoder(ffmpegBin = findFfmpegBinary()) {
+  if (_cachedHwEncoder !== undefined) return _cachedHwEncoder;
+  if (!ffmpegBin) {
+    _cachedHwEncoder = null;
+    return null;
+  }
+  try {
+    const out = execFileSync(ffmpegBin, ['-hide_banner', '-encoders'], {
+      encoding: 'utf8',
+      timeout: 4000,
+      windowsHide: true,
+    });
+    const order =
+      process.platform === 'win32'
+        ? ['h264_nvenc', 'h264_amf', 'h264_qsv', 'h264_mf']
+        : process.platform === 'darwin'
+          ? ['h264_videotoolbox']
+          : ['h264_nvenc', 'h264_vaapi', 'h264_qsv'];
+    for (const enc of order) {
+      if (new RegExp(`\\b${enc}\\b`).test(out)) {
+        _cachedHwEncoder = enc;
+        return enc;
+      }
+    }
+  } catch {
+    // ignore probe failure
+  }
+  _cachedHwEncoder = null;
+  return null;
+}
 
 export const VIDEO_ASPECTS = {
   '9:16': {
@@ -95,6 +132,7 @@ export function buildVideoExportArgs({
   trimStartSec = 0,
   trimEndSec = null,
   fps = 30,
+  videoCodec = 'libx264',
 }) {
   const spec = resolveVideoAspect(aspect);
   const safeStart = Math.max(0, Number(trimStartSec) || 0);
@@ -141,6 +179,19 @@ export function buildVideoExportArgs({
     filterComplex = `[0:v]ass='${escapedAss}',format=yuv420p[vout]`;
   }
 
+  const codecArgs =
+    videoCodec === 'h264_nvenc'
+      ? ['-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', '23', '-b:v', '0']
+      : videoCodec === 'h264_amf'
+        ? ['-c:v', 'h264_amf', '-quality', 'balanced', '-rc', 'cqp', '-qp_i', '22', '-qp_p', '22']
+        : videoCodec === 'h264_qsv'
+          ? ['-c:v', 'h264_qsv', '-global_quality', '23']
+          : videoCodec === 'h264_mf'
+            ? ['-c:v', 'h264_mf', '-b:v', '5M']
+            : videoCodec === 'h264_videotoolbox'
+              ? ['-c:v', 'h264_videotoolbox', '-b:v', '5M']
+              : ['-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'stillimage', '-crf', '22'];
+
   args.push(
     '-filter_complex',
     filterComplex,
@@ -150,14 +201,7 @@ export function buildVideoExportArgs({
     '1:a:0',
     '-t',
     clipDur.toFixed(3),
-    '-c:v',
-    'libx264',
-    '-preset',
-    'veryfast',
-    '-tune',
-    'stillimage',
-    '-crf',
-    '22',
+    ...codecArgs,
     '-c:a',
     'aac',
     '-b:a',
@@ -184,6 +228,7 @@ export async function renderSongLyricVideo({
   trimStartSec = 0,
   trimEndSec = null,
   onProgress = null,
+  signal = null,
 }) {
   const ffmpegBin = findFfmpegBinary();
   if (!ffmpegBin) {
@@ -236,55 +281,108 @@ export async function renderSongLyricVideo({
     });
     fs.writeFileSync(assPath, assContent, 'utf8');
 
-    const { args } = buildVideoExportArgs({
-      audioPath,
-      coverPath,
-      assPath,
-      outputPath,
-      aspect: spec.id,
-      bgHex: song.mood?.palette?.bgDeep || '#120814',
-      durationSec: targetDurSec,
-      trimStartSec: safeStart,
-      trimEndSec: safeEnd,
-    });
+    const hwCodec = detectHardwareH264Encoder(ffmpegBin);
+    const codecsToTry = hwCodec ? [hwCodec, 'libx264'] : ['libx264'];
 
-    onProgress?.({ progress: 5, message: `Rendering ${spec.id} karaoke video…` });
-
-    await new Promise((resolve, reject) => {
-      const child = spawn(ffmpegBin, args, {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
+    const runFfmpegOnce = (videoCodec) => {
+      const { args } = buildVideoExportArgs({
+        audioPath,
+        coverPath,
+        assPath,
+        outputPath,
+        aspect: spec.id,
+        bgHex: song.mood?.palette?.bgDeep || '#120814',
+        durationSec: targetDurSec,
+        trimStartSec: safeStart,
+        trimEndSec: safeEnd,
+        videoCodec,
       });
 
-      let stderrTail = '';
-      let lastPct = 5;
-      child.stdout?.on('data', (buf) => {
-        const text = buf.toString('utf8');
-        const m = /out_time_us=(\d+)/.exec(text) || /out_time_ms=(\d+)/.exec(text);
-        if (m) {
-          const us = parseInt(m[1], 10);
-          if (Number.isFinite(us) && targetDurSec > 0) {
-            const pct = Math.min(98, Math.max(5, Math.round((us / 1_000_000 / targetDurSec) * 95)));
-            if (pct > lastPct) {
-              lastPct = pct;
-              onProgress?.({ progress: pct, message: `Rendering ${spec.id} video… ${pct}%` });
+      onProgress?.({
+        progress: 5,
+        message: `Rendering ${spec.id} karaoke video${videoCodec !== 'libx264' ? ` (${videoCodec} GPU)` : ''}…`,
+      });
+
+      return new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+          const err = new Error('Video export cancelled.');
+          err.code = 'ABORTED';
+          return reject(err);
+        }
+        const child = spawn(ffmpegBin, args, {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        });
+
+        const onAbort = () => {
+          try {
+            child.kill('SIGTERM');
+          } catch {
+            // ignore
+          }
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+
+        let stderrTail = '';
+        let lastPct = 5;
+        child.stdout?.on('data', (buf) => {
+          const text = buf.toString('utf8');
+          const m = /out_time_us=(\d+)/.exec(text) || /out_time_ms=(\d+)/.exec(text);
+          if (m) {
+            const us = parseInt(m[1], 10);
+            if (Number.isFinite(us) && targetDurSec > 0) {
+              const pct = Math.min(98, Math.max(5, Math.round((us / 1_000_000 / targetDurSec) * 95)));
+              if (pct > lastPct) {
+                lastPct = pct;
+                onProgress?.({ progress: pct, message: `Rendering ${spec.id} video… ${pct}%` });
+              }
             }
           }
+        });
+        child.stderr?.on('data', (buf) => {
+          stderrTail = (stderrTail + buf.toString('utf8')).slice(-1500);
+        });
+        child.on('error', (e) => {
+          signal?.removeEventListener('abort', onAbort);
+          reject(e);
+        });
+        child.on('close', (code) => {
+          signal?.removeEventListener('abort', onAbort);
+          if (signal?.aborted) {
+            const err = new Error('Video export cancelled.');
+            err.code = 'ABORTED';
+            return reject(err);
+          }
+          if (code === 0 && fs.existsSync(outputPath) && fs.statSync(outputPath).size > 2048) {
+            resolve(videoCodec);
+          } else {
+            const detail = stderrTail.trim().split('\n').slice(-3).join(' ').slice(0, 240);
+            reject(new Error(`FFmpeg render failed (${videoCodec}, exit ${code})${detail ? `: ${detail}` : ''}`));
+          }
+        });
+      });
+    };
+
+    let lastErr = null;
+    for (const codec of codecsToTry) {
+      try {
+        if (fs.existsSync(outputPath)) {
+          try { fs.unlinkSync(outputPath); } catch {}
         }
-      });
-      child.stderr?.on('data', (buf) => {
-        stderrTail = (stderrTail + buf.toString('utf8')).slice(-1500);
-      });
-      child.on('error', reject);
-      child.on('close', (code) => {
-        if (code === 0 && fs.existsSync(outputPath)) {
-          resolve();
-        } else {
-          const detail = stderrTail.trim().split('\n').slice(-3).join(' ').slice(0, 240);
-          reject(new Error(`FFmpeg render failed (exit ${code})${detail ? `: ${detail}` : ''}`));
+        await runFfmpegOnce(codec);
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (err?.code === 'ABORTED') throw err;
+        // If GPU codec failed (e.g. driver absent), fall back cleanly to libx264
+        if (codec !== 'libx264') {
+          _cachedHwEncoder = null;
+          continue;
         }
-      });
-    });
+      }
+    }
+    if (lastErr) throw lastErr;
 
     onProgress?.({ progress: 100, message: 'Video ready!' });
     return { outputPath, spec, durationSec: targetDurSec, cleanup };

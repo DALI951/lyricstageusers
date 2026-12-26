@@ -27,12 +27,24 @@ const FILTERS = [
 ];
 
 const SORT_OPTIONS = [
-  { id: 'recent', label: 'Recent' },
+  { id: 'newest', label: 'Date Added' },
   { id: 'title', label: 'A–Z' },
   { id: 'artist', label: 'Artist' },
   { id: 'mostPlayed', label: 'Most Played' },
-  { id: 'newest', label: 'Newest' },
+  { id: 'recent', label: 'Recently Edited' },
 ];
+
+const SORT_STORAGE_KEY = 'lyricstage_library_sort_v1';
+
+function loadSavedSort() {
+  try {
+    const saved = localStorage.getItem(SORT_STORAGE_KEY);
+    if (saved && SORT_OPTIONS.some((o) => o.id === saved)) return saved;
+  } catch {
+    // ignore
+  }
+  return 'newest';
+}
 
 export default function LibrarySidebar({
   open,
@@ -61,7 +73,15 @@ export default function LibrarySidebar({
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('all');
   const [moodFilter, setMoodFilter] = useState('all');
-  const [sortBy, setSortBy] = useState('recent');
+  const [sortBy, setSortBy] = useState(loadSavedSort);
+  const handleSortChange = (nextSort) => {
+    setSortBy(nextSort);
+    try {
+      localStorage.setItem(SORT_STORAGE_KEY, nextSort);
+    } catch {
+      // ignore
+    }
+  };
   const [creatingPl, setCreatingPl] = useState(false);
   const [plName, setPlName] = useState('');
   const [selectMode, setSelectMode] = useState(false);
@@ -118,22 +138,44 @@ export default function LibrarySidebar({
 
     if (!activePlaylist) {
       if (sortBy === 'title') {
-        list.sort((a, b) => (a.title || '').localeCompare(b.title || '', undefined, { sensitivity: 'base' }));
+        list.sort(
+          (a, b) =>
+            (a.title || '').localeCompare(b.title || '', undefined, { sensitivity: 'base' }) ||
+            String(a.id || '').localeCompare(String(b.id || ''))
+        );
       } else if (sortBy === 'artist') {
         list.sort((a, b) => {
           const aa = (a.artist || '').trim();
           const bb = (b.artist || '').trim();
           if (!aa && bb) return 1;
           if (aa && !bb) return -1;
-          return aa.localeCompare(bb, undefined, { sensitivity: 'base' }) ||
-            (a.title || '').localeCompare(b.title || '', undefined, { sensitivity: 'base' });
+          return (
+            aa.localeCompare(bb, undefined, { sensitivity: 'base' }) ||
+            (a.title || '').localeCompare(b.title || '', undefined, { sensitivity: 'base' }) ||
+            String(a.id || '').localeCompare(String(b.id || ''))
+          );
         });
       } else if (sortBy === 'mostPlayed') {
-        list.sort((a, b) => (b.playCount || 0) - (a.playCount || 0) || (b.updatedAt || 0) - (a.updatedAt || 0));
-      } else if (sortBy === 'newest') {
-        list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        list.sort(
+          (a, b) =>
+            (b.playCount || 0) - (a.playCount || 0) ||
+            (b.createdAt || 0) - (a.createdAt || 0) ||
+            String(a.id || '').localeCompare(String(b.id || ''))
+        );
+      } else if (sortBy === 'recent') {
+        list.sort(
+          (a, b) =>
+            (b.updatedAt || 0) - (a.updatedAt || 0) ||
+            (b.createdAt || 0) - (a.createdAt || 0) ||
+            String(a.id || '').localeCompare(String(b.id || ''))
+        );
       } else {
-        list.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+        // Default stable order: Date Added (createdAt DESC) — never jumps on sync/favorite/offset edit!
+        list.sort(
+          (a, b) =>
+            (b.createdAt || 0) - (a.createdAt || 0) ||
+            String(a.id || '').localeCompare(String(b.id || ''))
+        );
       }
     }
     return list;
@@ -294,7 +336,7 @@ export default function LibrarySidebar({
           <select
             className="sidebar-sort-select"
             value={sortBy}
-            onChange={(e) => setSortBy(e.target.value)}
+            onChange={(e) => handleSortChange(e.target.value)}
             aria-label="Sort library"
           >
             {SORT_OPTIONS.map((o) => (
@@ -335,7 +377,7 @@ export default function LibrarySidebar({
               type="button"
               className="btn-accent btn-xs"
               style={{ marginLeft: 'auto' }}
-              onClick={() => onPlaySong(filtered[0].id)}
+              onClick={() => onPlaySong(filtered[0].id, filtered.map((x) => x.id))}
             >
               <Play size={11} fill="currentColor" /> Play All
             </button>
@@ -470,7 +512,7 @@ export default function LibrarySidebar({
                 className={`song-card ${active ? 'is-active' : ''} ${isNowPlayingTrack && isPlaying ? 'is-playing-now' : ''} ${isSelected ? 'is-selected' : ''} ${dragOverId === s.id ? 'is-drag-over' : ''}`}
                 onClick={() => (selectMode ? toggleSelectId(s.id) : onSelectSong(s.id))}
                 onDoubleClick={() => {
-                  if (!selectMode) onPlaySong?.(s.id);
+                  if (!selectMode) onPlaySong?.(s.id, filtered.map((x) => x.id));
                 }}
                 role="button"
                 tabIndex={0}
@@ -523,7 +565,7 @@ export default function LibrarySidebar({
                       className="sc-play-hover"
                       onClick={(e) => {
                         e.stopPropagation();
-                        onPlaySong(s.id);
+                        onPlaySong(s.id, filtered.map((x) => x.id));
                       }}
                       title={`Start playing “${s.title}”`}
                       aria-label={`Play ${s.title}`}

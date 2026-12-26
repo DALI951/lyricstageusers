@@ -138,10 +138,10 @@ export function buildCueCadenceFromEnvelope(env, cue, nextCueStartMs = null, son
   const len = f1 - f0 + 1;
   if (len < 10) return null;
 
-  // 140ms triangular moving average smooths out transient percussion hits while preserving vocal phrases
+  // 220ms triangular moving average smooths out transient snare/hi-hat percussion hits while preserving vocal phrases
   const vSmooth = new Float32Array(len);
   const flSmooth = new Float32Array(len);
-  const halfWin = 3;
+  const halfWin = 5;
   for (let i = 0; i < len; i++) {
     let sv = 0;
     let sfl = 0;
@@ -188,27 +188,41 @@ export function buildCueCadenceFromEnvelope(env, cue, nextCueStartMs = null, son
       endIdx--;
     }
     const trimmedTailFrames = len - 1 - endIdx;
-    if (trimmedTailFrames >= 12) {
+    if (trimmedTailFrames >= 10) {
       activeEnd = Math.min(len - 1, endIdx + 6); // +120ms natural vocal release
     }
   }
 
-  // Trim leading instrumental silence before vocal entry (capped at 28% so whispers aren't skipped)
-  if (contrast >= 0.28) {
+  // Trim leading instrumental silence before vocal entry (capped at 34% so intros don't start color sweep early)
+  if (contrast >= 0.24) {
     const headThresh = vLo + 0.19 * (vHi - vLo);
-    const maxHeadSkip = Math.min(Math.floor(len * 0.28), Math.max(0, activeEnd - minVocalFrames));
+    const maxHeadSkip = Math.min(Math.floor(len * 0.34), Math.max(0, activeEnd - minVocalFrames));
     let startIdx = 0;
     while (startIdx < maxHeadSkip && vSmooth[startIdx] < headThresh) {
       startIdx++;
     }
-    if (startIdx >= 10) {
+    if (startIdx >= 8) {
       activeStart = Math.max(0, startIdx - 3);
     }
   }
 
+  // Soft syllable-rate ceiling: if cue window is way longer than realistic singing duration and trailing vocal dips, pull in tail
+  const maxNaturalFrames = Math.round((totalSylls * msPerSyll * 1.55 + 450) / env.hopMs);
+  if (activeEnd - activeStart > maxNaturalFrames && contrast >= 0.18) {
+    const softTailThresh = vLo + 0.34 * (vHi - vLo);
+    let endIdx = activeEnd;
+    const minCap = Math.min(activeEnd, activeStart + maxNaturalFrames);
+    while (endIdx > minCap && vSmooth[endIdx] < softTailThresh) {
+      endIdx--;
+    }
+    if (activeEnd - endIdx >= 10) {
+      activeEnd = Math.min(activeEnd, endIdx + 5);
+    }
+  }
+
   const activeLen = Math.max(4, activeEnd - activeStart + 1);
-  // Contrast-gated warp: flat mixes stay silky steady; dynamic vocals speed up & slow down cleanly!
-  const warpStrength = Math.max(0.22, Math.min(1.0, (contrast - 0.12) / 0.42));
+  // Vocal-dominant gentle warp: sustained voice guides pacing instead of transient drums racing the sweep!
+  const warpStrength = Math.max(0.18, Math.min(0.92, (contrast - 0.12) / 0.45));
 
   const cum = new Float32Array(activeLen);
   let acc = 0;
@@ -216,10 +230,10 @@ export function buildCueCadenceFromEnvelope(env, cue, nextCueStartMs = null, son
     const fi = activeStart + i;
     const nv = Math.max(0, Math.min(1, (vSmooth[fi] - vLo) / (vHi - vLo)));
     const nf = Math.max(0, Math.min(1, flSmooth[fi] / flHi));
-    const activity = 0.42 * nv + 0.58 * nf;
-    // Bounded rate: slows to ~0.38x in quiet/held parts, accelerates to ~1.95x in rapid vocal bursts
-    const centered = (activity - 0.38) * 1.55;
-    const rate = Math.max(0.35, Math.min(2.05, 1 + centered * warpStrength));
+    const activity = 0.72 * nv + 0.28 * nf;
+    // Balanced rate [0.36x .. 1.60x]: slows genuinely during quiet breath gaps while capping fast drum spikes at 1.60x
+    const centered = (activity - 0.42) * 1.45;
+    const rate = Math.max(0.36, Math.min(1.60, 1 + centered * warpStrength));
     acc += rate;
     cum[i] = acc;
   }

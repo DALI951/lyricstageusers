@@ -9,6 +9,7 @@ import '../models/song.dart';
 import 'account_directory_service.dart';
 import 'crypto_vault.dart';
 import 'library_repo.dart';
+import 'lyrics_engine.dart';
 import 'media_importer.dart';
 
 class DiscoveredPc {
@@ -59,11 +60,13 @@ class SyncManager extends ChangeNotifier {
   String deviceId = '';
   String deviceName = 'Android Phone';
   String pcLanUrl = '';
-  String geminiModel = 'gemini-3.5-flash-lite';
+  String geminiModel = 'gemini-helium';
   String customLang = 'ar';
   String defaultDisplayTrack = 'original'; // 'original' | 'english' | 'phonetic' | 'lang:<code>'
   bool autoTranslateOnImport = false; // optional: off by default
   String autoTranslateLang = 'en'; // 'en' | 'phonetic' | language code (e.g. 'ar', 'fr', 'es')
+  String lyricsEnginePolicy = LyricsEngine.policyNewOnly; // 'new_only' | 'auto_upgrade_outdated'
+  bool protectManualLyrics = true;
   String cloudRepo = '';
 
   static const List<({String code, String name, String nativeName})> supportedLanguages = [
@@ -191,11 +194,14 @@ class SyncManager extends ChangeNotifier {
         'Android (${Platform.operatingSystemVersion.split(' ').first})';
     pcLanUrl = prefs.getString('ls_pc_lan_url') ?? '';
     geminiModel =
-        prefs.getString('ls_gemini_model') ?? 'gemini-3.5-flash-lite';
+        prefs.getString('ls_gemini_model') ?? 'gemini-helium';
     customLang = prefs.getString('ls_custom_lang') ?? 'ar';
     defaultDisplayTrack = prefs.getString('ls_default_display_track') ?? 'original';
     autoTranslateOnImport = prefs.getBool('ls_auto_translate_on_import') ?? false;
     autoTranslateLang = prefs.getString('ls_auto_translate_lang') ?? 'en';
+    lyricsEnginePolicy =
+        prefs.getString('ls_lyrics_engine_policy') ?? LyricsEngine.policyNewOnly;
+    protectManualLyrics = prefs.getBool('ls_protect_manual_lyrics') ?? true;
     cloudRepo = prefs.getString('ls_cloud_repo') ?? '';
     cloudBranch = prefs.getString('ls_cloud_branch') ?? 'main';
     cloudEnabled = prefs.getBool('ls_cloud_enabled') ?? false;
@@ -1335,6 +1341,357 @@ class SyncManager extends ChangeNotifier {
       notifyListeners();
       _drainPendingResync();
     }
+  }
+
+  /// Auto-recovers when the PC's Wi-Fi IP changed (DHCP lease renewal):
+  /// broadcasts a fast UDP discovery packet, verifies our saved sync token against
+  /// any responding PC URLs, and updates `pcLanUrl` seamlessly if found!
+  Future<bool> ensurePcReachable({Duration timeout = const Duration(seconds: 2)}) async {
+    if (!isPcPaired) return false;
+    final current = pcLanUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    if (current.isNotEmpty) {
+      try {
+        final ping = await http.get(
+          Uri.parse('$current/api/sync/remote/state'),
+          headers: {'X-LyricStage-Token': _pcSyncToken},
+        ).timeout(timeout);
+        if (ping.statusCode == 200) return true;
+      } catch (_) {
+        // Stale IP or unreachable — fall through to LAN auto-rediscovery!
+      }
+    }
+
+    final found = await discoverPcOnLan(timeout: const Duration(milliseconds: 1800));
+    final candidates = <String>[];
+    for (final pc in found) {
+      for (final u in [pc.primaryUrl, ...pc.lanUrls]) {
+        final norm = normalizeBaseUrl(u);
+        if (norm.isNotEmpty && norm != current && !candidates.contains(norm)) {
+          candidates.add(norm);
+        }
+      }
+    }
+
+    for (final base in candidates) {
+      try {
+        final res = await http.get(
+          Uri.parse('$base/api/sync/remote/state'),
+          headers: {'X-LyricStage-Token': _pcSyncToken},
+        ).timeout(const Duration(seconds: 2));
+        if (res.statusCode == 200) {
+          pcLanUrl = base;
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setString('ls_pc_lan_url', pcLanUrl);
+          notifyListeners();
+          return true;
+        }
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  /// Fetches the paired PC's live playback state for Remote Control & 1-Tap Handoff.
+  /// Automatically recovers via LAN UDP discovery if the PC's Wi-Fi IP changed!
+  Future<({String deviceName, bool hasFfmpeg, int sseClients, Map<String, dynamic>? state})>
+      fetchPcRemoteState({Duration timeout = const Duration(seconds: 3)}) async {
+    if (!isPcPaired) {
+      throw Exception('PC is not paired yet. Pair your PC in the Sync tab first.');
+    }
+
+    Future<http.Response> doGet(String base) => http.get(
+          Uri.parse('$base/api/sync/remote/state'),
+          headers: {
+            'X-LyricStage-Token': _pcSyncToken,
+            'Accept': 'application/json',
+          },
+        ).timeout(timeout);
+
+    http.Response res;
+    try {
+      res = await doGet(pcLanUrl);
+    } catch (_) {
+      final recovered = await ensurePcReachable(timeout: const Duration(seconds: 2));
+      if (!recovered) {
+        throw Exception(
+          'PC unreachable on Wi-Fi ($pcLanUrl). Make sure LyricStage is open on your PC and both devices are on the same Wi-Fi.',
+        );
+      }
+      res = await doGet(pcLanUrl);
+    }
+
+    if (res.statusCode == 401) {
+      throw Exception('PC pairing expired — re-pair with a fresh 6-digit code in Sync tab.');
+    }
+    if (res.statusCode != 200) {
+      throw Exception('PC remote state returned HTTP ${res.statusCode}');
+    }
+    final j = jsonDecode(res.body) as Map<String, dynamic>;
+    final rawState = j['state'];
+    return (
+      deviceName: (j['deviceName'] ?? 'LyricStage PC').toString(),
+      hasFfmpeg: j['hasFfmpeg'] == true,
+      sseClients: (j['sseClients'] is num) ? (j['sseClients'] as num).toInt() : 1,
+      state: rawState is Map ? Map<String, dynamic>.from(rawState) : null,
+    );
+  }
+
+  /// Sends a live remote control command to the paired LyricStage PC.
+  Future<void> sendPcRemoteCommand(
+    String command, {
+    Map<String, dynamic> payload = const {},
+    Duration timeout = const Duration(seconds: 4),
+  }) async {
+    if (!isPcPaired) throw Exception('Pair with your PC first.');
+
+    Future<http.Response> doPost(String base) => http
+        .post(
+          Uri.parse('$base/api/sync/remote/command'),
+          headers: {
+            'Content-Type': 'application/json',
+            'X-LyricStage-Token': _pcSyncToken,
+          },
+          body: jsonEncode({'command': command, ...payload}),
+        )
+        .timeout(timeout);
+
+    http.Response res;
+    try {
+      res = await doPost(pcLanUrl);
+    } catch (_) {
+      final recovered = await ensurePcReachable(timeout: const Duration(seconds: 2));
+      if (!recovered) {
+        throw Exception('PC unreachable on Wi-Fi ($pcLanUrl).');
+      }
+      res = await doPost(pcLanUrl);
+    }
+
+    if (res.statusCode == 401) {
+      throw Exception('PC pairing expired — re-pair with a fresh 6-digit code.');
+    }
+    if (res.statusCode != 200) {
+      throw Exception('PC command failed (HTTP ${res.statusCode})');
+    }
+  }
+
+  /// Bulletproof "Send Phone -> PC" handoff:
+  /// 1) Auto-recovers PC LAN IP if DHCP changed it.
+  /// 2) Sends the full portable song payload to `POST /api/sync/remote/handoff` so
+  ///    the PC NEVER 404s even for a brand-new song added on the phone!
+  /// 3) If the PC doesn't have the audio file yet and the phone has it locally,
+  ///    immediately uploads the MP3/M4A over Wi-Fi BEFORE starting playback on PC!
+  /// 4) Wakes the PC window and starts playback at exact `startSec`!
+  Future<String> sendSongToPcHandoff({
+    required SongRecord song,
+    required double startSec,
+    List<String> queueIds = const [],
+    int queueIndex = 0,
+    bool shuffle = false,
+    String repeatMode = 'off',
+  }) async {
+    if (!isPcPaired) {
+      throw Exception('Pair with your PC first in the Sync tab.');
+    }
+
+    final localAudio = repo.getAudioFile(song);
+    final payload = {
+      'songId': song.id,
+      'song': song.toPortableJson(),
+      'startSec': startSec,
+      'queueIds': queueIds,
+      'queueIndex': queueIndex,
+      'shuffle': shuffle,
+      'repeatMode': repeatMode,
+      'autoPlay': true,
+      'deferPlay': localAudio != null,
+    };
+
+    Future<http.Response> doHandoff(String base) => http
+        .post(
+          Uri.parse('$base/api/sync/remote/handoff'),
+          headers: {
+            'Content-Type': 'application/json',
+            'X-LyricStage-Token': _pcSyncToken,
+          },
+          body: jsonEncode(payload),
+        )
+        .timeout(const Duration(seconds: 12));
+
+    http.Response res;
+    try {
+      res = await doHandoff(pcLanUrl);
+    } catch (_) {
+      final recovered = await ensurePcReachable(timeout: const Duration(seconds: 2));
+      if (!recovered) {
+        throw Exception(
+          'Could not reach PC on Wi-Fi ($pcLanUrl). Open LyricStage on your PC on the same Wi-Fi.',
+        );
+      }
+      res = await doHandoff(pcLanUrl);
+    }
+
+    if (res.statusCode == 401) {
+      throw Exception('PC rejected pairing token — re-pair in the Sync tab.');
+    }
+    if (res.statusCode != 200) {
+      String errMsg = 'Send to PC failed (HTTP ${res.statusCode})';
+      try {
+        final ej = jsonDecode(res.body);
+        if (ej is Map && ej['error'] != null) errMsg = ej['error'].toString();
+      } catch (_) {}
+      throw Exception(errMsg);
+    }
+
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final resolvedSongId = (data['resolvedSongId'] ?? song.id).toString();
+    final needsAudioUpload = data['needsAudioUpload'] == true;
+    var sseClients = (data['sseClients'] is num) ? (data['sseClients'] as num).toInt() : 1;
+
+    if (localAudio != null) {
+      if (needsAudioUpload) {
+        final req = http.MultipartRequest(
+          'POST',
+          Uri.parse('$pcLanUrl/api/sync/songs/${Uri.encodeComponent(resolvedSongId)}/audio'),
+        )
+          ..headers['X-LyricStage-Token'] = _pcSyncToken
+          ..files.add(await http.MultipartFile.fromPath('audio', localAudio.path));
+        final streamed = await req.send().timeout(const Duration(seconds: 60));
+        if (streamed.statusCode >= 400) {
+          throw Exception('Could not upload audio to PC (HTTP ${streamed.statusCode}).');
+        }
+      }
+      // Now trigger playback on PC once audio is guaranteed on disk!
+      await sendPcRemoteCommand('handoffLoad', payload: {
+        'songId': resolvedSongId,
+        'startSec': startSec,
+        'queueIds': queueIds,
+        'queueIndex': queueIndex,
+        'shuffle': shuffle,
+        'repeatMode': repeatMode,
+        'autoPlay': true,
+      });
+    }
+
+    if (sseClients == 0) {
+      return 'Sent “${song.title}” to PC! Open the LyricStage window on your PC to start playback.';
+    }
+    return 'Sent “${song.title}” to PC${needsAudioUpload && localAudio != null ? ' (with audio)' : ''}!';
+  }
+
+  /// Requests a GPU/FFmpeg karaoke MP4 clip render from the paired LyricStage PC over LAN
+  /// and saves it atomically (`destPath.part` -> `destPath`). Pass a [client] so the caller
+  /// can abort immediately when Stop / Cancel is tapped!
+  Future<File> exportVideoClipFromPc({
+    required String songId,
+    required String destPath,
+    String aspect = '9:16',
+    String track = 'original',
+    String secondary = 'none',
+    double trimStartSec = 0,
+    double? trimEndSec,
+    http.Client? client,
+  }) async {
+    if (!isPcPaired) throw Exception('Pair with your PC first.');
+    final httpClient = client ?? http.Client();
+    final ownsClient = client == null;
+    final partFile = File('$destPath.part');
+    final finalFile = File(destPath);
+    try {
+      await finalFile.parent.create(recursive: true);
+      if (await partFile.exists()) await partFile.delete();
+      final req = http.Request(
+        'POST',
+        Uri.parse('$pcLanUrl/api/sync/songs/${Uri.encodeComponent(songId)}/export-video'),
+      )
+        ..headers['Content-Type'] = 'application/json'
+        ..headers['X-LyricStage-Token'] = _pcSyncToken
+        ..body = jsonEncode({
+          'aspect': aspect,
+          'track': track,
+          'secondary': secondary,
+          'trimStartSec': trimStartSec,
+          if (trimEndSec != null) 'trimEndSec': trimEndSec,
+        });
+      final streamed = await httpClient.send(req).timeout(const Duration(minutes: 4));
+      if (streamed.statusCode != 200) {
+        final errBody = await streamed.stream.bytesToString().catchError((_) => '');
+        String msg = 'PC video render failed (HTTP ${streamed.statusCode})';
+        try {
+          final j = jsonDecode(errBody);
+          if (j is Map && j['error'] != null) msg = j['error'].toString();
+        } catch (_) {}
+        throw Exception(msg);
+      }
+      final sink = partFile.openWrite();
+      try {
+        await streamed.stream.pipe(sink);
+      } finally {
+        await sink.close();
+      }
+      if (!await partFile.exists() || await partFile.length() < 4096) {
+        throw Exception('PC returned an empty video file.');
+      }
+      if (await finalFile.exists()) await finalFile.delete();
+      await partFile.rename(finalFile.path);
+      return finalFile;
+    } catch (e) {
+      if (await partFile.exists()) {
+        try {
+          await partFile.delete();
+        } catch (_) {}
+      }
+      rethrow;
+    } finally {
+      if (ownsClient) httpClient.close();
+    }
+  }
+
+  /// Saves Lyric Engine Rollout Policy (`new_only` vs `auto_upgrade_outdated`)
+  /// and whether manually edited / Tap-Synced lyrics stay protected during rescans.
+  Future<void> saveLyricsEnginePrefs({
+    String? policy,
+    bool? protectManual,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (policy != null &&
+        (policy == LyricsEngine.policyNewOnly ||
+            policy == LyricsEngine.policyAutoUpgrade)) {
+      lyricsEnginePolicy = policy;
+      await prefs.setString('ls_lyrics_engine_policy', policy);
+    }
+    if (protectManual != null) {
+      protectManualLyrics = protectManual;
+      await prefs.setBool('ls_protect_manual_lyrics', protectManual);
+    }
+    notifyListeners();
+  }
+
+  /// Offloads a single-song AI audio analysis (lyrics + timing + notes) to the paired PC over Wi-Fi!
+  Future<SongRecord?> rescanSongOnPc(
+    String songId, {
+    String mode = LyricsEngine.modeAiFull,
+  }) async {
+    if (!isPcPaired) return null;
+    final uri = Uri.parse(
+      '${pcLanUrl.replaceAll(RegExp(r'/+$'), '')}/api/sync/songs/${Uri.encodeComponent(songId)}/rescan-lyrics',
+    );
+    final res = await http
+        .post(
+          uri,
+          headers: {
+            'X-LyricStage-Token': _pcSyncToken,
+            'Content-Type': 'application/json',
+          },
+          body: jsonEncode({'mode': mode}),
+        )
+        .timeout(const Duration(seconds: 120));
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      return null;
+    }
+    final decoded = jsonDecode(res.body);
+    if (decoded is Map && decoded['song'] is Map) {
+      return SongRecord.fromJson(Map<String, dynamic>.from(decoded['song'] as Map));
+    }
+    return null;
   }
 
   /// Exports all currently cached tracks on the phone into public `Music/LyricStage/`.

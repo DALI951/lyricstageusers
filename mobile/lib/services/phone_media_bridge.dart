@@ -62,6 +62,7 @@ class PhoneMediaBridge {
   static void Function(String text)? _sharedTextHandler;
   static String? _bufferedSharedText;
   static final Set<void Function(Map<String, dynamic> state)> _updateStateListeners = {};
+  static final Set<void Function(int progress, String message)> _clipProgressListeners = {};
   static bool _channelHandlerBound = false;
 
   static void _ensureChannelHandler() {
@@ -86,9 +87,27 @@ class PhoneMediaBridge {
             cb(map);
           }
         }
+      } else if (call.method == 'onClipRenderProgress') {
+        if (call.arguments is Map) {
+          final map = Map<String, dynamic>.from(call.arguments as Map);
+          final pct = (map['progress'] is num) ? (map['progress'] as num).toInt() : 0;
+          final msg = (map['message'] ?? '').toString();
+          for (final cb in List<void Function(int, String)>.from(_clipProgressListeners)) {
+            cb(pct, msg);
+          }
+        }
       }
       return null;
     });
+  }
+
+  static void addClipRenderProgressListener(void Function(int progress, String message) listener) {
+    _clipProgressListeners.add(listener);
+    _ensureChannelHandler();
+  }
+
+  static void removeClipRenderProgressListener(void Function(int progress, String message) listener) {
+    _clipProgressListeners.remove(listener);
   }
 
   /// Registers a listener for live Android Share-Sheet (`ACTION_SEND`) payloads
@@ -158,6 +177,23 @@ class PhoneMediaBridge {
       if (st.isDenied) {
         await Permission.notification.request();
       }
+    } catch (_) {}
+  }
+
+  /// Posts a system completion/failure notification (used for long-running background
+  /// tasks like library lyric engine rescans so the user is alerted even if app is backgrounded).
+  static Future<void> showTaskNotification({
+    required String title,
+    required String body,
+    bool isError = false,
+  }) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _ch.invokeMethod<bool>('showTaskNotification', {
+        'title': title,
+        'body': body,
+        'isError': isError,
+      });
     } catch (_) {}
   }
 
@@ -374,6 +410,91 @@ class PhoneMediaBridge {
     if (!Platform.isAndroid) return;
     try {
       await _ch.invokeMethod<bool>('clearReadyUpdate');
+    } catch (_) {}
+  }
+
+  /// Opens Android's native Share Sheet for a PNG quote card or MP4 karaoke reel via FileProvider.
+  static Future<bool> shareFile({
+    required String path,
+    required String mimeType,
+    String title = 'Share via LyricStage',
+  }) async {
+    if (!Platform.isAndroid) return false;
+    final ok = await _ch.invokeMethod<bool>('shareFile', {
+      'path': path,
+      'mimeType': mimeType,
+      'title': title,
+    });
+    return ok == true;
+  }
+
+  /// Saves a rendered PNG quote card to `Pictures/LyricStage/` or MP4 video reel to `Movies/LyricStage/`.
+  static Future<({String displayPath, String contentUri, String fileName})?>
+      saveMediaToGallery({
+    required String sourcePath,
+    required String fileName,
+    required String mimeType,
+    required String kind, // 'image' | 'video'
+    String subFolder = 'LyricStage',
+  }) async {
+    if (!Platform.isAndroid) return null;
+    final res = await _ch.invokeMethod<Map<dynamic, dynamic>>('saveMediaToGallery', {
+      'sourcePath': sourcePath,
+      'fileName': fileName,
+      'mimeType': mimeType,
+      'kind': kind,
+      'subFolder': subFolder,
+    });
+    if (res == null) return null;
+    return (
+      displayPath: (res['displayPath'] ?? '').toString(),
+      contentUri: (res['contentUri'] ?? '').toString(),
+      fileName: (res['fileName'] ?? fileName).toString(),
+    );
+  }
+
+  /// Renders a hardware-accelerated karaoke MP4 video clip directly on Android (100% offline!).
+  static Future<Map<String, dynamic>> renderKaraokeVideoClip({
+    required String outputPath,
+    required String audioPath,
+    String? coverPath,
+    required String title,
+    required String artist,
+    required String aspect,
+    required String theme,
+    required int bgDeepColor,
+    required int accentColor,
+    required int litColor,
+    required int startMs,
+    required int endMs,
+    required List<Map<String, dynamic>> cues,
+  }) async {
+    if (!Platform.isAndroid) {
+      throw Exception('On-device video rendering is only supported on Android.');
+    }
+    final raw = await _ch.invokeMethod<Map<dynamic, dynamic>>('renderKaraokeVideoClip', {
+      'outputPath': outputPath,
+      'audioPath': audioPath,
+      'coverPath': coverPath,
+      'title': title,
+      'artist': artist,
+      'aspect': aspect,
+      'theme': theme,
+      'bgDeepColor': bgDeepColor,
+      'accentColor': accentColor,
+      'litColor': litColor,
+      'startMs': startMs,
+      'endMs': endMs,
+      'cues': cues,
+    });
+    return raw != null ? Map<String, dynamic>.from(raw) : const {};
+  }
+
+  /// Immediately cancels any active on-device Android karaoke video render and cleans temp files.
+  static Future<void> cancelKaraokeVideoClip() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _ch.invokeMethod<bool>('cancelKaraokeVideoClip');
     } catch (_) {}
   }
 

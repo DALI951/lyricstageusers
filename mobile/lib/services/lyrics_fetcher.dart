@@ -36,7 +36,7 @@ class LocalLyricsResult {
 class LyricsFetcher {
   static const String _lrclibBase = 'https://lrclib.net/api';
   static const String _userAgent =
-      'LyricStage-Android/1.0 (https://github.com/DALI951/lyricstageusers)';
+      'LyricStage-Android/2.4 (https://github.com/DALI951/lyricstage)';
 
   static const Set<String> _genericArtists = {
     '',
@@ -515,22 +515,67 @@ class LyricsFetcher {
       .replaceAll(RegExp(r'\s+'), ' ')
       .trim();
 
+  static String _cleanChannelArtist(String raw) {
+    var a = raw.trim();
+    if (a.isEmpty) return '';
+    if (_genericArtists.contains(a.toLowerCase())) return '';
+    a = a.replaceFirst(RegExp(r'\s*-\s*Topic$', caseSensitive: false), '').trim();
+    if (RegExp(r'vevo$', caseSensitive: false).hasMatch(a) && a.length > 5) {
+      a = a.replaceFirst(RegExp(r'vevo$', caseSensitive: false), '').trim();
+      if (!a.contains(' ')) {
+        a = a.replaceAllMapped(RegExp(r'([a-z])([A-Z])'), (m) => '${m[1]} ${m[2]}');
+      }
+    }
+    final stripped = a
+        .replaceFirst(
+          RegExp(
+            r'\s+(?:official(?:\s+music)?(?:\s+channel)?|music\s+channel|tv|lyrics?)$',
+            caseSensitive: false,
+          ),
+          '',
+        )
+        .trim();
+    if (stripped.length >= 2) a = stripped;
+    if (_genericArtists.contains(a.toLowerCase())) return '';
+    return a;
+  }
+
+  static bool _isLikelyUploaderOrLabel(String rawArtist) {
+    final s = rawArtist.trim();
+    if (s.isEmpty) return true;
+    if (_genericArtists.contains(s.toLowerCase())) return true;
+    return RegExp(
+      r'\b(records?|recordings?|entertainment|music\s*group|nation|lyrics?|tv|vevo|topic|channel|visualizer|promoter|network|radio|vibes|beats)\b',
+      caseSensitive: false,
+    ).hasMatch(s);
+  }
+
   static ({String title, String artist}) cleanTrackMetadataForLookup(
     String rawTitle,
     String rawArtist,
   ) {
+    final res = cleanTrackMetadataCandidates(rawTitle, rawArtist);
+    return (title: res.title, artist: res.artist);
+  }
+
+  static ({String title, String artist, List<({String artist, String title})> candidates})
+      cleanTrackMetadataCandidates(
+    String rawTitle,
+    String rawArtist,
+  ) {
     var title = rawTitle.trim();
-    var artist = rawArtist.trim();
+    var artist = _cleanChannelArtist(rawArtist);
 
     title = title
         .replaceAll(RegExp(r'\.(mp3|m4a|wav|flac|ogg|opus|webm|aac)$', caseSensitive: false), '')
         .trim();
     title = title.replaceFirst(RegExp(r'^\d{1,3}\s*[.\-_]\s+'), '').trim();
     title = title.replaceAll(RegExp(r'\s*\[[A-Za-z0-9_-]{8,16}\]\s*$'), '').trim();
+    title = title.replaceFirst(RegExp(r'\s*\|\s*[^|]{2,60}$'), '').trim();
     title = title
         .replaceAll(
           RegExp(
-            r'\s*[\(\[](?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video|visualizer)|lyrics?|audio|hd|4k|hq|mv|remastered(?:\s*\d{4})?|320\s*kbps|explicit|clean)[\)\]]',
+            r'\s*[\(\[](?:official\s*(?:music\s*|lyric\s*|hd\s*|4k\s*)?(?:video|audio|lyric\s*video|visualizer|mv)?|(?:color\s*coded\s*)?lyrics?(?:\s*video)?|audio|hd|4k|hq|mv|m/v|remastered(?:\s*\d{4})?|320\s*kbps|explicit|clean|full\s*song|prod\.?\s*(?:by\s+)?[^\)\]]+|(?:eng(?:lish)?|ar(?:abic)?|es|fr)\s*sub(?:s|titles?)?|sub\s*español)[\)\]]',
             caseSensitive: false,
           ),
           '',
@@ -542,20 +587,66 @@ class LyricsFetcher {
       artist = '';
     }
 
-    if (artist.isEmpty) {
-      final m = RegExp(r'^(.{2,60}?)\s+[-\u2013\u2014]\s+(.{2,})$').firstMatch(title);
-      if (m != null) {
-        artist = m.group(1)!.trim();
-        title = m.group(2)!.trim();
+    final rawCleanedTitle = title;
+    final candidates = <({String artist, String title})>[];
+    void pushCand(String a, String t) {
+      final cleanT = t
+          .replaceAll(RegExp(r'\s*[\(\[]?(?:feat\.?|ft\.?)\s+[^\)\]]+[\)\]]?', caseSensitive: false), '')
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
+      final finalT = cleanT.isNotEmpty ? cleanT : t.trim();
+      final finalA = a.trim();
+      if (finalT.isEmpty) return;
+      final key = '${_normalizeCompare(finalA)}::${_normalizeCompare(finalT)}';
+      if (!candidates.any((c) => '${_normalizeCompare(c.artist)}::${_normalizeCompare(c.title)}' == key)) {
+        candidates.add((artist: finalA, title: finalT));
       }
+    }
+
+    final m = RegExp(r'^(.{2,60}?)\s+[-\u2013\u2014]\s+(.{2,})$').firstMatch(title);
+    if (m != null) {
+      final dashLeft = m.group(1)!.trim();
+      final dashRight = m.group(2)!.trim();
+      final normArtist = _normalizeCompare(artist);
+      final normLeft = _normalizeCompare(dashLeft);
+      final normRight = _normalizeCompare(dashRight);
+      final isLabel = _isLikelyUploaderOrLabel(rawArtist);
+      if (artist.isEmpty ||
+          isLabel ||
+          normArtist.isEmpty ||
+          normArtist.contains(normLeft) ||
+          normLeft.contains(normArtist)) {
+        artist = dashLeft;
+        title = dashRight;
+        pushCand(dashLeft, dashRight);
+        final rawCleanA = _cleanChannelArtist(rawArtist);
+        if (rawCleanA.isNotEmpty && _normalizeCompare(rawCleanA) != normLeft) {
+          pushCand(rawCleanA, dashRight);
+        }
+      } else if (normArtist.contains(normRight) || normRight.contains(normArtist)) {
+        title = dashLeft;
+        pushCand(artist, dashLeft);
+      } else {
+        pushCand(dashLeft, dashRight);
+        pushCand(artist, dashRight);
+        pushCand(artist, rawCleanedTitle);
+        artist = dashLeft;
+        title = dashRight;
+      }
+    } else {
+      pushCand(artist, title);
     }
 
     final noFeat = title
         .replaceAll(RegExp(r'\s*[\(\[]?(?:feat\.?|ft\.?)\s+[^\)\]]+[\)\]]?', caseSensitive: false), '')
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();
+    final finalTitle = noFeat.isNotEmpty ? noFeat : title;
+    if (candidates.isEmpty && finalTitle.isNotEmpty) {
+      pushCand(artist, finalTitle);
+    }
 
-    return (title: noFeat.isNotEmpty ? noFeat : title, artist: artist);
+    return (title: finalTitle, artist: artist, candidates: candidates);
   }
 
   static int _scoreCandidate(
@@ -579,7 +670,7 @@ class LyricsFetcher {
       } else if (nItemT.contains(nTargetT) || nTargetT.contains(nItemT)) {
         score += 30;
       } else {
-        score -= 30;
+        score -= 35;
       }
     }
 
@@ -591,7 +682,7 @@ class LyricsFetcher {
       } else if (nItemA.contains(nTargetA) || nTargetA.contains(nItemA)) {
         score += 22;
       } else {
-        score -= 15;
+        score -= 18;
       }
     }
 
@@ -602,8 +693,10 @@ class LyricsFetcher {
         score += 30;
       } else if (diff <= 8) {
         score += 15;
+      } else if (diff > 45) {
+        score -= 45;
       } else if (diff > 20) {
-        score -= 25;
+        score -= 22;
       }
     }
 
@@ -659,7 +752,7 @@ class LyricsFetcher {
     return null;
   }
 
-  /// Fetches synced (or plain) lyrics from the free LRCLIB API.
+  /// Fetches synced (or plain) lyrics from the free LRCLIB API across ranked lookup candidates.
   static Future<LocalLyricsResult?> fetchLyricsFromLrclib({
     required String title,
     String artist = '',
@@ -667,8 +760,9 @@ class LyricsFetcher {
     double durationSec = 0,
     http.Client? client,
   }) async {
-    final cleaned = cleanTrackMetadataForLookup(title, artist);
-    if (cleaned.title.isEmpty) return null;
+    final cleaned = cleanTrackMetadataCandidates(title, artist);
+    final candidates = cleaned.candidates;
+    if (candidates.isEmpty) return null;
 
     final httpClient = client ?? http.Client();
     final ownsClient = client == null;
@@ -680,57 +774,58 @@ class LyricsFetcher {
     try {
       LocalLyricsResult? plainFallback;
 
-      // 1. Exact /api/get when both title & artist are known
-      if (cleaned.artist.isNotEmpty) {
-        try {
-          final qp = <String, String>{
-            'track_name': cleaned.title,
-            'artist_name': cleaned.artist,
-            if (album.trim().isNotEmpty) 'album_name': album.trim(),
-            if (durationSec > 10) 'duration': durationSec.round().toString(),
-          };
-          final uri = Uri.parse('$_lrclibBase/get').replace(queryParameters: qp);
-          final res = await httpClient
-              .get(uri, headers: headers)
-              .timeout(const Duration(seconds: 7));
-          if (res.statusCode == 200) {
-            final decoded = jsonDecode(res.body);
-            if (decoded is Map<String, dynamic>) {
-              final match = _formatLrclibMatch(decoded, fallbackDurationSec: durationSec);
-              if (match != null && match.synced) return match;
-              plainFallback = match;
+      for (final cand in candidates.take(2)) {
+        // 1. Exact /api/get when both title & artist are known
+        if (cand.artist.isNotEmpty) {
+          try {
+            final qp = <String, String>{
+              'track_name': cand.title,
+              'artist_name': cand.artist,
+              if (album.trim().isNotEmpty) 'album_name': album.trim(),
+              if (durationSec > 10) 'duration': durationSec.round().toString(),
+            };
+            final uri = Uri.parse('$_lrclibBase/get').replace(queryParameters: qp);
+            final res = await httpClient
+                .get(uri, headers: headers)
+                .timeout(const Duration(seconds: 7));
+            if (res.statusCode == 200) {
+              final decoded = jsonDecode(res.body);
+              if (decoded is Map<String, dynamic>) {
+                final match = _formatLrclibMatch(decoded, fallbackDurationSec: durationSec);
+                if (match != null && match.synced) return match;
+                plainFallback ??= match;
+              }
             }
-          }
-        } catch (_) {}
-      }
+          } catch (_) {}
+        }
 
-      // 2. Fuzzy /api/search fallback
-      final query = cleaned.artist.isNotEmpty
-          ? '${cleaned.artist} ${cleaned.title}'
-          : cleaned.title;
-      final searchUri = Uri.parse('$_lrclibBase/search')
-          .replace(queryParameters: {'q': query});
-      final searchRes = await httpClient
-          .get(searchUri, headers: headers)
-          .timeout(const Duration(seconds: 7));
-      if (searchRes.statusCode == 200) {
-        final decoded = jsonDecode(searchRes.body);
-        if (decoded is List && decoded.isNotEmpty) {
-          Map<String, dynamic>? best;
-          var bestScore = -999;
-          for (final raw in decoded) {
-            if (raw is! Map) continue;
-            final map = raw.cast<String, dynamic>();
-            final sc = _scoreCandidate(map, cleaned.title, cleaned.artist, durationSec);
-            if (sc > bestScore) {
-              bestScore = sc;
-              best = map;
+        // 2. Fuzzy /api/search fallback
+        final query = cand.artist.isNotEmpty ? '${cand.artist} ${cand.title}' : cand.title;
+        final searchUri =
+            Uri.parse('$_lrclibBase/search').replace(queryParameters: {'q': query});
+        final searchRes = await httpClient
+            .get(searchUri, headers: headers)
+            .timeout(const Duration(seconds: 7));
+        if (searchRes.statusCode == 200) {
+          final decoded = jsonDecode(searchRes.body);
+          if (decoded is List && decoded.isNotEmpty) {
+            Map<String, dynamic>? best;
+            var bestScore = -999;
+            for (final raw in decoded) {
+              if (raw is! Map) continue;
+              final map = raw.cast<String, dynamic>();
+              final sc = _scoreCandidate(map, cand.title, cand.artist, durationSec);
+              if (sc > bestScore) {
+                bestScore = sc;
+                best = map;
+              }
             }
-          }
-          if (best != null && bestScore >= 10) {
-            final match = _formatLrclibMatch(best, fallbackDurationSec: durationSec);
-            if (match != null) {
-              if (match.synced || plainFallback == null) return match;
+            if (best != null && bestScore >= 15) {
+              final match = _formatLrclibMatch(best, fallbackDurationSec: durationSec);
+              if (match != null) {
+                if (match.synced) return match;
+                plainFallback ??= match;
+              }
             }
           }
         }
@@ -744,7 +839,201 @@ class LyricsFetcher {
     }
   }
 
-  /// Full lookup pipeline: ID3/FLAC embedded tags first, then LRCLIB online.
+  static final RegExp _neteaseCreditRe = RegExp(
+    r'^(?:作词|作曲|编曲|制作人?|演唱|歌手|词|曲|混音|母带|录音|监制|和声|lyricist|composer|arranger|producer|written\s*by|produced\s*by|mixed\s*by)\s*[:：]',
+    caseSensitive: false,
+  );
+
+  /// Secondary synced-LRC database (NetEase Cloud Music public search + lyric API).
+  static Future<LocalLyricsResult?> fetchLyricsFromNetEase({
+    required String title,
+    String artist = '',
+    double durationSec = 0,
+    http.Client? client,
+  }) async {
+    final cleaned = cleanTrackMetadataForLookup(title, artist);
+    if (cleaned.title.isEmpty) return null;
+
+    final httpClient = client ?? http.Client();
+    final ownsClient = client == null;
+    const headers = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      'Referer': 'https://music.163.com/',
+      'Accept': 'application/json',
+    };
+
+    try {
+      final query = cleaned.artist.isNotEmpty
+          ? '${cleaned.artist} ${cleaned.title}'
+          : cleaned.title;
+      final searchUri = Uri.parse('https://music.163.com/api/search/get').replace(
+        queryParameters: {'s': query, 'type': '1', 'limit': '8'},
+      );
+      final sr = await httpClient
+          .get(searchUri, headers: headers)
+          .timeout(const Duration(seconds: 7));
+      if (sr.statusCode != 200) return null;
+      final sj = jsonDecode(utf8.decode(sr.bodyBytes, allowMalformed: true));
+      final songs = (sj is Map && sj['result'] is Map && sj['result']['songs'] is List)
+          ? sj['result']['songs'] as List
+          : const [];
+      if (songs.isEmpty) return null;
+
+      final nTargetT = _normalizeCompare(cleaned.title);
+      final nTargetA = _normalizeCompare(cleaned.artist);
+
+      final scored = <({Map<String, dynamic> song, String t, String a, double dur, int score})>[];
+      for (final raw in songs) {
+        if (raw is! Map) continue;
+        final s = raw.cast<String, dynamic>();
+        final sTitle = (s['name'] ?? '').toString().trim();
+        final sArtist = (s['artists'] is List)
+            ? (s['artists'] as List)
+                .whereType<Map>()
+                .map((e) => (e['name'] ?? '').toString().trim())
+                .where((e) => e.isNotEmpty)
+                .join(', ')
+            : '';
+        final sDur = (s['duration'] is num) ? (s['duration'] as num).toDouble() / 1000.0 : 0.0;
+        final nT = _normalizeCompare(sTitle);
+        final nA = _normalizeCompare(sArtist);
+
+        var score = 0;
+        if (nTargetT.isNotEmpty && nT.isNotEmpty) {
+          if (nT == nTargetT) {
+            score += 60;
+          } else if (nT.contains(nTargetT) || nTargetT.contains(nT)) {
+            score += 32;
+          } else {
+            continue;
+          }
+        } else {
+          continue;
+        }
+        if (nTargetA.isNotEmpty && nA.isNotEmpty) {
+          if (nA == nTargetA) {
+            score += 45;
+          } else if (nA.contains(nTargetA) || nTargetA.contains(nA)) {
+            score += 24;
+          } else {
+            score -= 22;
+          }
+        }
+        if (durationSec > 10 && sDur > 10) {
+          final diff = (sDur - durationSec).abs();
+          if (diff <= 4) {
+            score += 25;
+          } else if (diff <= 10) {
+            score += 12;
+          } else if (diff > 35) {
+            score -= 45;
+          }
+        }
+        if (score >= 40) {
+          scored.add((song: s, t: sTitle, a: sArtist, dur: sDur, score: score));
+        }
+      }
+      scored.sort((a, b) => b.score.compareTo(a.score));
+
+      for (final cand in scored.take(2)) {
+        final id = cand.song['id'];
+        if (id == null) continue;
+        final lUri = Uri.parse('https://music.163.com/api/song/lyric').replace(
+          queryParameters: {'os': 'pc', 'id': id.toString(), 'lv': '-1'},
+        );
+        final lr = await httpClient
+            .get(lUri, headers: headers)
+            .timeout(const Duration(seconds: 7));
+        if (lr.statusCode != 200) continue;
+        final lj = jsonDecode(utf8.decode(lr.bodyBytes, allowMalformed: true));
+        final rawLrc = (lj is Map && lj['lrc'] is Map)
+            ? (lj['lrc']['lyric'] ?? '').toString().trim()
+            : '';
+        if (rawLrc.isEmpty) continue;
+        final parsed = parseLrcContent(rawLrc);
+        final filtered = parsed.cues
+            .where((c) => !(c.startMs <= 12000 && _neteaseCreditRe.hasMatch(c.text)))
+            .toList();
+        if (filtered.length < 3) continue;
+        final reindexed = [
+          for (var i = 0; i < filtered.length; i++)
+            LyricCue(
+              id: i,
+              text: filtered[i].text,
+              startMs: filtered[i].startMs,
+              endMs: filtered[i].endMs,
+              vocalStartMs: filtered[i].vocalStartMs,
+              vocalEndMs: filtered[i].vocalEndMs,
+            ),
+        ];
+        return LocalLyricsResult(
+          found: true,
+          synced: true,
+          source: 'netease',
+          timingSource: 'netease',
+          title: cand.t,
+          artist: cand.a,
+          rawLyrics: reindexed.map((c) => c.text).join('\n'),
+          cues: reindexed,
+          durationSec: cand.dur > 0 ? cand.dur : (durationSec > 0 ? durationSec : parsed.durationSec),
+        );
+      }
+      return null;
+    } catch (_) {
+      return null;
+    } finally {
+      if (ownsClient) httpClient.close();
+    }
+  }
+
+  /// Plain-lyrics database fallback (Lyrics.ovh) when no synced LRC is available.
+  static Future<LocalLyricsResult?> fetchLyricsFromLyricsOvh({
+    required String title,
+    String artist = '',
+    double durationSec = 0,
+    http.Client? client,
+  }) async {
+    final cleaned = cleanTrackMetadataForLookup(title, artist);
+    if (cleaned.title.isEmpty || cleaned.artist.isEmpty) return null;
+
+    final httpClient = client ?? http.Client();
+    final ownsClient = client == null;
+    try {
+      final uri = Uri.parse(
+        'https://api.lyrics.ovh/v1/${Uri.encodeComponent(cleaned.artist)}/${Uri.encodeComponent(cleaned.title)}',
+      );
+      final res = await httpClient
+          .get(uri, headers: const {'Accept': 'application/json', 'User-Agent': _userAgent})
+          .timeout(const Duration(seconds: 6));
+      if (res.statusCode != 200) return null;
+      final j = jsonDecode(utf8.decode(res.bodyBytes, allowMalformed: true));
+      var raw = (j is Map ? (j['lyrics'] ?? '').toString() : '')
+          .replaceAll('\r\n', '\n')
+          .trim();
+      if (raw.length < 40) return null;
+      raw = raw.replaceFirst(RegExp(r'^Paroles de la chanson[^\n]*\n+', caseSensitive: false), '').trim();
+      final cues = buildSimpleBpmCues(raw, durationSec: durationSec > 0 ? durationSec : 180);
+      if (cues.length < 3) return null;
+      return LocalLyricsResult(
+        found: true,
+        synced: false,
+        source: 'lyrics-ovh',
+        timingSource: 'bpm',
+        title: cleaned.title,
+        artist: cleaned.artist,
+        rawLyrics: raw,
+        cues: cues,
+        durationSec: durationSec > 0 ? durationSec : 180,
+      );
+    } catch (_) {
+      return null;
+    } finally {
+      if (ownsClient) httpClient.close();
+    }
+  }
+
+  /// Full multi-DB lookup pipeline: ID3/FLAC embedded -> LRCLIB synced -> NetEase synced
+  /// -> embedded plain -> LRCLIB plain -> Lyrics.ovh plain.
   static Future<LocalLyricsResult?> resolveLocalTrackLyrics({
     File? audioFile,
     required String title,
@@ -805,6 +1094,29 @@ class LyricsFetcher {
       );
     }
 
+    if (allowNetwork && bestTitle.isNotEmpty) {
+      final netease = await fetchLyricsFromNetEase(
+        title: bestTitle,
+        artist: bestArtist,
+        durationSec: durationSec,
+        client: client,
+      );
+      if (netease != null && netease.found && netease.synced) {
+        return LocalLyricsResult(
+          found: true,
+          synced: true,
+          source: netease.source,
+          timingSource: netease.timingSource,
+          title: bestTitle.isNotEmpty ? bestTitle : netease.title,
+          artist: bestArtist.isNotEmpty ? bestArtist : netease.artist,
+          album: bestAlbum,
+          rawLyrics: netease.rawLyrics,
+          cues: netease.cues,
+          durationSec: durationSec > 0 ? durationSec : netease.durationSec,
+        );
+      }
+    }
+
     if (embedded != null && embedded.found && embedded.rawLyrics.isNotEmpty) {
       final cues = buildSimpleBpmCues(
         embedded.rawLyrics,
@@ -826,6 +1138,18 @@ class LyricsFetcher {
 
     if (lrcResult != null && lrcResult.found) {
       return lrcResult;
+    }
+
+    if (allowNetwork && bestTitle.isNotEmpty) {
+      final ovh = await fetchLyricsFromLyricsOvh(
+        title: bestTitle,
+        artist: bestArtist,
+        durationSec: durationSec,
+        client: client,
+      );
+      if (ovh != null && ovh.found) {
+        return ovh;
+      }
     }
 
     return embedded;

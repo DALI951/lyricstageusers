@@ -26,6 +26,7 @@ const FILES_UPLOAD_URL = 'https://generativelanguage.googleapis.com/upload/v1bet
 const FILES_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/';
 
 const MODEL_THINKING_LEVELS = {
+  'gemini-helium': 'low',
   'gemini-3.5-flash-lite': 'minimal',
   'gemini-3.1-flash-lite': 'minimal',
   'gemini-4-hydrogen': 'low',
@@ -33,6 +34,7 @@ const MODEL_THINKING_LEVELS = {
 };
 
 const TEXT_FALLBACK_ORDER = [
+  'gemini-helium',
   'gemini-3.5-flash-lite',
   'gemini-4-hydrogen',
   'gemini-3.1-flash-lite',
@@ -40,10 +42,18 @@ const TEXT_FALLBACK_ORDER = [
 ];
 
 const MULTIMODAL_FALLBACK_ORDER = [
+  'gemini-helium',
   'gemini-4-hydrogen',
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
 ];
+
+const TRANSCRIBE_FALLBACK_ORDER = [
+  'gemini-transcribe-1',
+  'gemini-3.5-transcribe',
+];
+
+const INTERACTIONS_API_REVISION = '2026-05-20';
 
 function getFallbackChain(primary, multimodal = false) {
   const order = multimodal ? MULTIMODAL_FALLBACK_ORDER : TEXT_FALLBACK_ORDER;
@@ -132,23 +142,138 @@ function extractWordAnnotations(interaction) {
   const words = [];
   for (const step of interaction?.steps || []) {
     for (const content of step?.content || []) {
+      const contentBytes =
+        typeof content?.text === 'string' && content.text
+          ? Buffer.from(content.text, 'utf8')
+          : null;
       for (const ann of content?.annotations || []) {
-        if (ann?.type === 'word_info' && typeof ann.text === 'string') {
-          const startMs = parseDurationOffsetMs(ann.start_offset);
-          const endMs = parseDurationOffsetMs(ann.end_offset);
-          if (startMs !== null) {
-            words.push({
-              text: ann.text.trim(),
-              startMs,
-              endMs: endMs !== null ? Math.max(startMs + 40, endMs) : startMs + 220,
-              speaker: ann.speaker || null,
-            });
-          }
+        if (ann?.type !== 'word_info') continue;
+        let wordText = typeof ann.text === 'string' ? ann.text.trim() : '';
+        if (
+          !wordText &&
+          contentBytes &&
+          typeof ann.start_index === 'number' &&
+          typeof ann.end_index === 'number' &&
+          ann.end_index > ann.start_index
+        ) {
+          wordText = contentBytes
+            .subarray(
+              Math.max(0, ann.start_index),
+              Math.min(contentBytes.length, ann.end_index)
+            )
+            .toString('utf8')
+            .trim();
+        }
+        if (!wordText) continue;
+        const startMs = parseDurationOffsetMs(ann.start_offset);
+        const endMs = parseDurationOffsetMs(ann.end_offset);
+        if (startMs !== null) {
+          words.push({
+            text: wordText,
+            startMs,
+            endMs: endMs !== null ? Math.max(startMs + 40, endMs) : startMs + 220,
+            speaker: ann.speaker || null,
+            languageCode: ann.language_code || '',
+          });
         }
       }
     }
   }
   return words.filter((w) => w.text.length > 0);
+}
+
+const VALID_PITCH_NOTE_RE = /^[A-Ga-g](?:#|b|♯|♭)?[0-8]?$/;
+
+/**
+ * Normalizes AI-generated timed musical note phrases (`noteCues`) so every cue has
+ * clean chronological millisecond boundaries, valid pitch names, chord, instrument,
+ * section, intensity, and motif.
+ */
+export function normalizeNoteCues(rawNotes = [], maxAudioMs = 600000, offsetMs = 0) {
+  if (!Array.isArray(rawNotes) || rawNotes.length === 0) return [];
+  const capMs = Math.max(5000, Math.round(Number(maxAudioMs) || 600000));
+  const cleaned = [];
+
+  for (const row of rawNotes) {
+    if (!row || typeof row !== 'object') continue;
+    const rawStart =
+      typeof row.startMs === 'number' && Number.isFinite(row.startMs)
+        ? row.startMs
+        : typeof row.start === 'number' && Number.isFinite(row.start)
+          ? Math.round(row.start * 1000) + offsetMs
+          : null;
+    if (rawStart === null) continue;
+    const rawEnd =
+      typeof row.endMs === 'number' && Number.isFinite(row.endMs)
+        ? row.endMs
+        : typeof row.end === 'number' && Number.isFinite(row.end)
+          ? Math.round(row.end * 1000) + offsetMs
+          : rawStart + 2800;
+
+    const rawNoteList = Array.isArray(row.notes)
+      ? row.notes
+      : typeof row.notes === 'string'
+        ? row.notes.split(/[\s,→>-]+/)
+        : [];
+    const notes = rawNoteList
+      .map((n) => {
+        const s = (typeof n === 'object' && n ? String(n.pitch || n.note || '') : String(n || ''))
+          .trim()
+          .replace(/♯/g, '#')
+          .replace(/♭/g, 'b');
+        if (!s || !VALID_PITCH_NOTE_RE.test(s)) return '';
+        return s[0].toUpperCase() + s.slice(1);
+      })
+      .filter(Boolean)
+      .slice(0, 16);
+
+    const chord = String(row.chord || '').trim().slice(0, 24);
+    const instrument = String(row.instrument || '').trim().slice(0, 32);
+    const section = String(row.section || '').trim().slice(0, 40);
+    const motif = String(row.motif || '').trim().slice(0, 80);
+    const rawInt = String(row.intensity || 'normal').toLowerCase();
+    const intensity = ['soft', 'normal', 'peak'].includes(rawInt) ? rawInt : 'normal';
+
+    if (notes.length === 0 && !chord && !motif) continue;
+
+    const startMs = Math.max(0, Math.min(capMs - 250, Math.round(rawStart)));
+    const endMs = Math.max(startMs + 350, Math.min(capMs, Math.round(rawEnd)));
+    cleaned.push({
+      startMs,
+      endMs,
+      notes,
+      chord,
+      instrument: instrument || 'Melody',
+      section,
+      intensity,
+      motif,
+    });
+  }
+
+  cleaned.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+  const out = [];
+  for (const item of cleaned) {
+    const prev = out[out.length - 1];
+    if (prev) {
+      if (
+        Math.abs(item.startMs - prev.startMs) < 900 &&
+        prev.chord === item.chord &&
+        prev.notes.join(',') === item.notes.join(',')
+      ) {
+        continue;
+      }
+      if (item.startMs < prev.endMs && item.startMs > prev.startMs + 250) {
+        prev.endMs = item.startMs;
+      }
+    }
+    out.push(item);
+  }
+
+  return out.map((c, idx) => ({ id: idx, ...c }));
+}
+
+export function mergeNoteCues(baseNotes = [], extraNotes = [], maxAudioMs = 600000) {
+  return normalizeNoteCues([...(baseNotes || []), ...(extraNotes || [])], maxAudioMs, 0);
 }
 
 function stripJsonFences(text) {
@@ -381,6 +506,7 @@ async function callInteractionWithFallback({
           headers: {
             'Content-Type': 'application/json',
             'x-goog-api-key': cleanKey,
+            'Api-Revision': INTERACTIONS_API_REVISION,
           },
           body: JSON.stringify(body),
           signal: AbortSignal.timeout(timeoutMs),
@@ -563,15 +689,17 @@ export function parseTimestampToMs(str) {
 }
 
 /**
- * Aligns structured lyric cues against a real audio file (MP3/M4A/WAV/OGG/WEBM):
- * 1. First tries `gemini-3.5-transcribe` (dedicated STT with true word-level timestamps!)
- *    + global Needleman-Wunsch fuzzy alignment so every sung word locks to exact ms.
- * 2. Falls back to multimodal `gemini-4-hydrogen` / `gemini-3.5-flash-lite` structured
- *    JSON line-level audio alignment if transcribe fails or match confidence < 0.38.
+ * Pure AI Multimodal Audio Engine:
+ * 1. Listens directly to the real audio file using `gemini-transcribe-1` (exact millisecond
+ *    word-level timestamps) + `gemini-helium` (chunked multimodal audio listening).
+ * 2. Extracts BOTH exact verbatim sung lyrics + word/line timestamps AND synced musical notes
+ *    (`noteCues`, `musicalKey`, `bpm`, `isInstrumental`).
+ * 3. If the song has NO lyrics at all (instrumental), cleanly sets `isInstrumental: true`,
+ *    `cues: []`, `timingSource: 'ai-instrumental'`, and generates full-song synced musical notes!
  */
 export async function syncLyricsWithAudio({
   apiKey,
-  model = 'gemini-4-hydrogen',
+  model = 'gemini-helium',
   audioPath,
   mimeType,
   cues = [],
@@ -580,6 +708,8 @@ export async function syncLyricsWithAudio({
   styleTags = '',
   sourceLanguage = '',
   trustGuideWindows = false,
+  recoverGapsOnly = false,
+  includeNotes = true,
 }) {
   const cleanKey = String(apiKey || '').trim();
   if (!cleanKey) {
@@ -594,39 +724,198 @@ export async function syncLyricsWithAudio({
   const audioMime = normalizeAudioMime(audioPath, mimeType);
   const stat = fs.statSync(audioPath);
 
-  // Offline 20ms center-channel vocal prominence envelope (~150ms via FFmpeg, zero API cost):
-  // detects missed vocal regions ("big skips") & anchors unmatched word runs!
+  // Offline 20ms vocal envelope used only to get accurate duration and detect skipped vocal windows
   const vocalEnv = await extractAudioVocalEnvelope(audioPath).catch(() => null);
   const effDurationSec =
     durationSec > 0 ? durationSec : vocalEnv?.durationMs ? vocalEnv.durationMs / 1000 : 0;
   const maxAudioMs = effDurationSec > 0 ? Math.round(effDurationSec * 1000) : 600000;
   const multimodalModels = getFallbackChain(model, true);
 
+  const noteCueItemSchema = {
+    type: 'object',
+    properties: {
+      start: { type: 'number', description: 'Phrase start time in seconds relative to start of this audio clip.' },
+      end: { type: 'number', description: 'Phrase end time in seconds relative to start of this audio clip.' },
+      notes: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Sequence of main melody/riff musical pitch notes in scientific notation (e.g. ["E4","G4","A4","B4"]).',
+      },
+      chord: { type: 'string', description: 'Active harmony chord symbol (e.g. "Am7", "Fmaj7", "C", "G").' },
+      instrument: { type: 'string', description: 'Lead instrument for this phrase (e.g. "Piano", "Guitar", "Synth Lead", "Strings", "Bass").' },
+      section: { type: 'string', description: 'Section name (e.g. "Intro", "Verse 1", "Chorus", "Guitar Solo", "Outro").' },
+      intensity: { type: 'string', enum: ['soft', 'normal', 'peak'] },
+      motif: { type: 'string', description: 'Short 2-5 word musical feel cue (e.g. "Warm arpeggio", "Rising synth hook").' },
+    },
+    required: ['start', 'end', 'notes', 'chord', 'instrument'],
+  };
+
   const transcribeSegmentSchema = {
     type: 'object',
     properties: {
-      language: { type: 'string', description: 'ISO 639-1 language code of the main vocals (e.g. en, ja, ar, pt, es).' },
+      hasLyrics: { type: 'boolean', description: 'True if there are actual sung/rapped human lyrics in this clip; false if purely instrumental.' },
+      language: { type: 'string', description: 'ISO 639-1 language code of the main vocals (e.g. en, ja, ar, pt, es), or "instrumental" if none.' },
+      musicalKey: { type: 'string', description: 'Detected musical key (e.g. "C minor", "G major", "F# minor").' },
+      bpm: { type: 'integer', description: 'Estimated tempo in BPM (e.g. 96, 128).' },
       lines: {
         type: 'array',
         items: {
           type: 'object',
           properties: {
-            start: { type: 'number', description: 'Start time in seconds relative to start of this audio clip (e.g. 4.3).' },
-            end: { type: 'number', description: 'End time in seconds relative to start of this audio clip (e.g. 7.8).' },
-            text: { type: 'string', description: 'Exact sung lyric line in original language.' },
+            start: { type: 'number', description: 'Exact vocal start time in seconds relative to 0.0s of this clip (e.g. 4.35).' },
+            end: { type: 'number', description: 'Exact vocal end time in seconds relative to 0.0s of this clip (e.g. 7.80).' },
+            mid: { type: 'number', description: 'Optional exact midpoint second when tempo shifts, holds a note, or pauses mid-line.' },
+            text: { type: 'string', description: 'Exact verbatim sung lyric line in original language. Never invent words or output [Music].' },
             section: { type: 'string', description: 'Optional section label like Verse, Chorus, Bridge.' },
           },
           required: ['start', 'end', 'text'],
         },
       },
+      notes: {
+        type: 'array',
+        items: noteCueItemSchema,
+        description: 'Timed musical note phrases (every 2-5 seconds) covering melodies, chords, intros, breaks, and solos.',
+      },
     },
-    required: ['lines'],
+    required: ['hasLyrics', 'lines', 'notes'],
   };
 
-  // Helper: transcribes a specific local audio slice [startMs, endMs] using inline base64 MP3
+  const notesOnlySchema = {
+    type: 'object',
+    properties: {
+      hasLyrics: { type: 'boolean' },
+      musicalKey: { type: 'string', description: 'Detected musical key (e.g. "A minor", "D major").' },
+      bpm: { type: 'integer', description: 'Estimated tempo in BPM.' },
+      notes: {
+        type: 'array',
+        items: noteCueItemSchema,
+        description: 'Continuous synced musical note & chord phrases every 2-5 seconds across the entire clip.',
+      },
+    },
+    required: ['notes'],
+  };
+
+  const isNonLyricNoise = (txt) =>
+    /^[\s♪♫🎵🎶]*(\[[^\]]{1,30}\]|\([^)]*(?:music|instrumental|applause|silence|beat|intro|outro)[^)]*\)|\.{2,}|♪+|♫+)[\s♪♫🎵🎶]*$/i.test(
+      String(txt || '').trim()
+    );
+
+  // Helper: generates synced musical notes from an already-uploaded audioInputPart or sliced chunks
+  const generateNotesFromAudio = async (uploadedAudioPart) => {
+    try {
+      if (effDurationSec > 95 && findFfmpegBinary()) {
+        const chunkMs = 75000;
+        const overlapMs = 4000;
+        let allNotes = [];
+        let musicalKey = '';
+        let bpm = null;
+        let modelUsed = multimodalModels[0];
+        for (let s = 0; s < maxAudioMs; s += chunkMs) {
+          const wStart = s === 0 ? 0 : Math.max(0, s - overlapMs);
+          const wEnd = Math.min(maxAudioMs, s + chunkMs);
+          if (wEnd - wStart < 3000) break;
+          const slicePath = await extractAudioSlice(audioPath, wStart, wEnd);
+          if (!slicePath) continue;
+          try {
+            const sliceB64 = fs.readFileSync(slicePath).toString('base64');
+            const winDurSec = Math.max(1, (wEnd - wStart) / 1000);
+            const { parsed, modelUsed: mu } = await callInteractionWithFallback({
+              apiKey: cleanKey,
+              endpoint: V1BETA_INTERACTIONS,
+              models: multimodalModels,
+              timeoutMs: 90000,
+              expectJson: true,
+              buildBody: (activeModel) => ({
+                model: activeModel,
+                system_instruction:
+                  'You are a master musician and audio pitch transcriber. Listen carefully to this audio clip from 0.0s to the end and transcribe the real musical melody notes (scientific pitch like C4, D#4, G4, A4), chord progression (Am7, Fmaj7, C, G), lead instrument, and section as continuous synced phrases every 2.5–5 seconds relative to 0.0s of THIS clip. Track the actual sound accurately.',
+                input: [
+                  {
+                    type: 'text',
+                    text: `Song: "${title || 'Track'}". ${styleTags ? `Style: ${styleTags}. ` : ''}Clip is ${winDurSec.toFixed(1)}s long (from ${(wStart / 1000).toFixed(1)}s to ${(wEnd / 1000).toFixed(1)}s). Output musicalKey, bpm, and continuous synced musical notes covering this entire clip.`,
+                  },
+                  { type: 'audio', data: sliceB64, mime_type: 'audio/mpeg' },
+                ],
+                response_format: {
+                  type: 'text',
+                  mime_type: 'application/json',
+                  schema: notesOnlySchema,
+                },
+                generation_config: {
+                  max_output_tokens: 6144,
+                  ...(MODEL_THINKING_LEVELS[activeModel] ? { thinking_level: MODEL_THINKING_LEVELS[activeModel] } : {}),
+                },
+                store: false,
+              }),
+            });
+            modelUsed = mu;
+            if (!musicalKey && parsed?.musicalKey) musicalKey = String(parsed.musicalKey).trim();
+            if (!bpm && Number.isFinite(Number(parsed?.bpm)) && Number(parsed.bpm) >= 40 && Number(parsed.bpm) <= 240) {
+              bpm = Math.round(Number(parsed.bpm));
+            }
+            const norm = normalizeNoteCues(parsed?.notes || [], maxAudioMs, wStart);
+            allNotes = mergeNoteCues(allNotes, norm, maxAudioMs);
+          } catch {
+            // continue remaining chunks
+          } finally {
+            try {
+              if (fs.existsSync(slicePath)) fs.unlinkSync(slicePath);
+            } catch {}
+          }
+          if (wEnd >= maxAudioMs) break;
+        }
+        return { noteCues: allNotes, musicalKey, bpm, modelUsed };
+      }
+
+      const { parsed, modelUsed } = await callInteractionWithFallback({
+        apiKey: cleanKey,
+        endpoint: V1BETA_INTERACTIONS,
+        models: multimodalModels,
+        timeoutMs: 95000,
+        expectJson: true,
+        buildBody: (activeModel) => ({
+          model: activeModel,
+          system_instruction:
+            'You are a master musician and audio pitch transcriber. Listen closely to the entire track from 0.0s to the end and extract the real synced melody notes (scientific pitch like C4, E4, G4, A4), active chord progression, lead instrument, and musical section as continuous timed phrases every 2.5–5 seconds. Track the real sound accurately.',
+          input: [
+            {
+              type: 'text',
+              text: `Song: "${title || 'Track'}". ${styleTags ? `Style: ${styleTags}. ` : ''}${effDurationSec ? `Duration: ${effDurationSec.toFixed(1)}s. ` : ''}Return musicalKey, bpm, and continuous synced musical notes across the entire song.`,
+            },
+            uploadedAudioPart,
+          ],
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: notesOnlySchema,
+          },
+          generation_config: {
+            max_output_tokens: 8192,
+            ...(MODEL_THINKING_LEVELS[activeModel] ? { thinking_level: MODEL_THINKING_LEVELS[activeModel] } : {}),
+          },
+          store: false,
+        }),
+      });
+      return {
+        noteCues: normalizeNoteCues(parsed?.notes || [], maxAudioMs, 0),
+        musicalKey: String(parsed?.musicalKey || '').trim(),
+        bpm:
+          Number.isFinite(Number(parsed?.bpm)) && Number(parsed.bpm) >= 40 && Number(parsed.bpm) <= 240
+            ? Math.round(Number(parsed.bpm))
+            : null,
+        modelUsed,
+      };
+    } catch {
+      return { noteCues: [], musicalKey: '', bpm: null, modelUsed: multimodalModels[0] };
+    }
+  };
+
+  // Helper: transcribes BOTH lyrics AND musical notes for a local audio slice [startMs, endMs]
   const transcribeAudioWindow = async (winStartMs, winEndMs, hintContext = '') => {
     const slicePath = await extractAudioSlice(audioPath, winStartMs, winEndMs);
-    if (!slicePath) return { cues: [], language: '', modelUsed: '' };
+    if (!slicePath) {
+      return { cues: [], noteCues: [], hasLyrics: false, language: '', musicalKey: '', bpm: null, modelUsed: '' };
+    }
     try {
       const sliceB64 = fs.readFileSync(slicePath).toString('base64');
       const winDurSec = Math.max(1, (winEndMs - winStartMs) / 1000);
@@ -634,46 +923,47 @@ export async function syncLyricsWithAudio({
         apiKey: cleanKey,
         endpoint: V1BETA_INTERACTIONS,
         models: multimodalModels,
-        timeoutMs: 95000,
+        timeoutMs: 105000,
         expectJson: true,
-        buildBody: (activeModel) => {
-          const body = {
-            model: activeModel,
-            system_instruction:
-              'You are a precision karaoke lyric transcriber. Listen carefully to EVERY second of this audio clip from 0.0s to the very end and transcribe EVERY sung/rapped vocal line (including soft vocals, background hooks, and quiet bridges) in its original language with exact start/end seconds relative to 0.0s of THIS clip. Do NOT skip verses or summarize repeated choruses—transcribe every single sung line! Skip only pure silence or purely instrumental sections with no singing.',
-            input: [
-              {
-                type: 'text',
-                text: `Song: "${title || 'Unknown'}". ${styleTags ? `Style: ${styleTags}. ` : ''}This clip is ${winDurSec.toFixed(1)}s long (from ${(winStartMs / 1000).toFixed(1)}s to ${(winEndMs / 1000).toFixed(1)}s of the song). ${hintContext}Return EVERY sung line with exact start/end seconds relative to 0.0s of this clip.`,
-              },
-              {
-                type: 'audio',
-                data: sliceB64,
-                mime_type: 'audio/mpeg',
-              },
-            ],
-            response_format: {
+        buildBody: (activeModel) => ({
+          model: activeModel,
+          system_instruction:
+            'You are a precision AI karaoke lyricist and music transcriber. Listen carefully to EVERY second of this audio clip from 0.0s to the end.\n' +
+            '1) LYRICS (`lines`): Transcribe EVERY real sung/rapped vocal line verbatim in its original language with exact `start`, `end`, and optional `mid` seconds relative to 0.0s of THIS clip. Do NOT skip verses or repeated choruses. Do NOT invent lyrics or write `[Music]` tags — if a section or the whole clip is purely instrumental with NO human singing, set `hasLyrics: false` and return an empty `lines: []` array.\n' +
+            '2) MUSICAL NOTES (`notes`): ALWAYS transcribe the real synced musical melody pitch notes (e.g. ["E4","G4","A4","B4"]), active chord (e.g. "Em7"), lead instrument, and section every 2.5–5 seconds across the entire clip (especially during intros, instrumental breaks, solos, and purely instrumental tracks).',
+          input: [
+            {
               type: 'text',
-              mime_type: 'application/json',
-              schema: transcribeSegmentSchema,
+              text: `Song: "${title || 'Unknown'}". ${styleTags ? `Style: ${styleTags}. ` : ''}This clip is ${winDurSec.toFixed(1)}s long (from ${(winStartMs / 1000).toFixed(1)}s to ${(winEndMs / 1000).toFixed(1)}s of the song). ${hintContext}Return exact sung lines (if any) AND synced musical notes with timestamps relative to 0.0s of this clip.`,
             },
-            generation_config: {
-              max_output_tokens: 4096,
-              ...(MODEL_THINKING_LEVELS[activeModel] ? { thinking_level: MODEL_THINKING_LEVELS[activeModel] } : {}),
+            {
+              type: 'audio',
+              data: sliceB64,
+              mime_type: 'audio/mpeg',
             },
-            store: false,
-          };
-          return body;
-        },
+          ],
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: transcribeSegmentSchema,
+          },
+          generation_config: {
+            max_output_tokens: 8192,
+            ...(MODEL_THINKING_LEVELS[activeModel] ? { thinking_level: MODEL_THINKING_LEVELS[activeModel] } : {}),
+          },
+          store: false,
+        }),
       });
 
       const out = (parsed?.lines || [])
-        .filter((l) => l && typeof l.text === 'string' && l.text.trim())
+        .filter((l) => l && typeof l.text === 'string' && l.text.trim() && !isNonLyricNoise(l.text))
         .map((l, idx) => {
           const relS = Math.max(0, Math.min(winDurSec - 0.1, Number(l.start) || 0));
           const relE = Math.max(relS + 0.3, Math.min(winDurSec, Number(l.end) || relS + 2.2));
           const s = Math.min(maxAudioMs - 300, Math.round(winStartMs + relS * 1000));
           const e = Math.max(s + 350, Math.min(maxAudioMs, Math.round(winStartMs + relE * 1000)));
+          const relM = typeof l.mid === 'number' && Number.isFinite(l.mid) ? Math.round(winStartMs + l.mid * 1000) : null;
+          const hasMid = relM !== null && relM > s + 120 && relM < e - 120;
           return {
             id: idx,
             text: l.text.trim(),
@@ -685,13 +975,32 @@ export async function syncLyricsWithAudio({
             endMs: e,
             vocalStartMs: s,
             vocalEndMs: e,
-            beats: null,
+            beats: hasMid
+              ? [
+                  { timeMs: s, progress: 0 },
+                  { timeMs: relM, progress: 0.5 },
+                  { timeMs: e, progress: 1 },
+                ]
+              : null,
+            ...(hasMid ? { beatsOrigin: 'syllable' } : {}),
             words: null,
           };
         });
-      return { cues: out, language: parsed?.language || '', modelUsed };
+      const noteCues = normalizeNoteCues(parsed?.notes || [], maxAudioMs, winStartMs);
+      return {
+        cues: out,
+        noteCues,
+        hasLyrics: out.length > 0 && parsed?.hasLyrics !== false,
+        language: parsed?.language || '',
+        musicalKey: String(parsed?.musicalKey || '').trim(),
+        bpm:
+          Number.isFinite(Number(parsed?.bpm)) && Number(parsed.bpm) >= 40 && Number(parsed.bpm) <= 240
+            ? Math.round(Number(parsed.bpm))
+            : null,
+        modelUsed,
+      };
     } catch {
-      return { cues: [], language: '', modelUsed: '' };
+      return { cues: [], noteCues: [], hasLyrics: false, language: '', musicalKey: '', bpm: null, modelUsed: '' };
     } finally {
       try {
         if (fs.existsSync(slicePath)) fs.unlinkSync(slicePath);
@@ -699,18 +1008,19 @@ export async function syncLyricsWithAudio({
     }
   };
 
-  // Helper: scans for big uncovered vocal gaps and recovers any missed sung lines!
+  // Helper: scans for uncovered vocal gaps (>=7.5s) and recovers any missed sung lines!
   const recoverGapsIfAny = async (initialCues) => {
-    if (!vocalEnv || !findFfmpegBinary()) return { cues: initialCues, recoveredCount: 0, language: '' };
+    if (!vocalEnv || !findFfmpegBinary()) return { cues: initialCues, recoveredCount: 0, language: '', modelUsed: '' };
     const gaps = detectMissedVocalGaps(initialCues, vocalEnv, effDurationSec, {
-      minGapMs: 10000,
-      minVocalSec: 2.2,
-      maxGaps: 4,
+      minGapMs: 7500,
+      minVocalSec: 1.8,
+      maxGaps: 6,
     });
-    if (gaps.length === 0) return { cues: initialCues, recoveredCount: 0, language: '' };
+    if (gaps.length === 0) return { cues: initialCues, recoveredCount: 0, language: '', modelUsed: '' };
 
     const recovered = [];
     let lang = '';
+    let lastModel = '';
     for (const gap of gaps) {
       const seg = await transcribeAudioWindow(
         gap.startMs,
@@ -720,15 +1030,36 @@ export async function syncLyricsWithAudio({
       if (seg.cues.length > 0) {
         recovered.push(...seg.cues);
         if (!lang && seg.language) lang = seg.language;
+        if (seg.modelUsed) lastModel = seg.modelUsed;
       }
     }
-    if (recovered.length === 0) return { cues: initialCues, recoveredCount: 0, language: '' };
+    if (recovered.length === 0) return { cues: initialCues, recoveredCount: 0, language: '', modelUsed: lastModel };
     return {
       cues: mergeRecoveredCues(initialCues, recovered, maxAudioMs),
       recoveredCount: recovered.length,
       language: lang,
+      modelUsed: lastModel,
     };
   };
+
+  // Targeted gap-recovery mode (e.g. partial YouTube auto-ASR that missed a verse/chorus):
+  // keeps valid existing lines and ONLY transcribes uncovered vocal sections!
+  if (recoverGapsOnly && Array.isArray(cues) && cues.length > 0) {
+    const rec = await recoverGapsIfAny(cues);
+    const refined = await refineCuesWithAudioCadence(rec.cues, audioPath, {
+      env: vocalEnv,
+      autoCalibrateOffset: true,
+      maxOffsetShiftMs: 3000,
+    }).catch(() => ({ cues: rec.cues }));
+    return {
+      cues: refined.cues,
+      sourceLanguage: rec.language || sourceLanguage || 'auto',
+      timingSource: rec.recoveredCount > 0 ? 'ai-hybrid' : 'yt-asr',
+      confidence: 0.88,
+      modelUsed: rec.modelUsed || multimodalModels[0],
+      recoveredGapLines: rec.recoveredCount,
+    };
+  }
 
   let uploadedFile = null;
   let audioInputPart = null;
@@ -756,8 +1087,10 @@ export async function syncLyricsWithAudio({
 
     let bestResult = null;
     let transcribeError = null;
+    let transcribeWords = [];
+    let transcribeModelUsed = '';
 
-    // Pass 1: Dedicated `gemini-3.5-transcribe` word-level timestamp alignment
+    // Pass 1: Dedicated `gemini-transcribe-1` (with `gemini-3.5-transcribe` fallback) for exact word-level ms timestamps!
     try {
       const langHint = resolveBcp47Hint(sourceLanguage);
       const transcribeConfig = {
@@ -767,132 +1100,97 @@ export async function syncLyricsWithAudio({
         },
         ...(langHint ? { language_codes: [langHint] } : {}),
       };
-      const transcribeBody = {
-        model: 'gemini-3.5-transcribe',
-        input: [audioInputPart],
-        store: false,
-        generation_config: {
-          transcription_config: transcribeConfig,
-        },
-      };
 
-      const tRes = await fetch(V1BETA_INTERACTIONS, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': cleanKey,
-        },
-        body: JSON.stringify(transcribeBody),
-        signal: AbortSignal.timeout(120000),
-      });
+      for (const tModel of TRANSCRIBE_FALLBACK_ORDER) {
+        const transcribeBody = {
+          model: tModel,
+          input: [audioInputPart],
+          store: false,
+          generation_config: {
+            transcription_config: transcribeConfig,
+          },
+        };
 
-      if (tRes.ok) {
-        const tJson = await tRes.json();
-        const wordAnns = extractWordAnnotations(tJson);
-        if (wordAnns.length >= 4) {
-          if (cues.length === 0) {
-            const builtRaw = buildCuesFromTranscriptWords(wordAnns);
-            const builtScored = repairAndScoreWordTimings(builtRaw, effDurationSec);
-            if (builtScored.timingQuality !== 'collapsed') {
-              // Check for big skips (missed vocal sections!) BEFORE trusting Pass 1
-              const gaps = vocalEnv
-                ? detectMissedVocalGaps(builtScored.cues, vocalEnv, effDurationSec, { minGapMs: 10000, minVocalSec: 2.2, maxGaps: 5 })
-                : [];
-              const missedVocalSec = gaps.reduce((s, g) => s + (g.vocalSec || 0), 0);
-              const coveredSec = builtScored.cues.reduce(
-                (s, c) => s + Math.max(0, (c.endMs - c.startMs) / 1000),
-                0
-              );
-              // If STT missed >45% of vocal content on a long song, prefer chunked multimodal Pass 2!
-              const severelyIncomplete =
-                effDurationSec >= 60 &&
-                ((gaps.length >= 2 && missedVocalSec > coveredSec * 0.8) ||
-                  (builtScored.cues.length < 5 && missedVocalSec >= 8));
+        const tRes = await fetch(V1BETA_INTERACTIONS, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': cleanKey,
+            'Api-Revision': INTERACTIONS_API_REVISION,
+          },
+          body: JSON.stringify(transcribeBody),
+          signal: AbortSignal.timeout(120000),
+        });
 
-              if (!severelyIncomplete) {
-                let finalCues = builtScored.cues;
-                let recoveredCount = 0;
-                if (gaps.length > 0) {
-                  const rec = await recoverGapsIfAny(finalCues);
-                  finalCues = rec.cues;
-                  recoveredCount = rec.recoveredCount;
-                  if (recoveredCount > 0) {
-                    const ref = await refineCuesWithAudioCadence(finalCues, audioPath).catch(() => null);
-                    if (ref?.cues) finalCues = ref.cues;
-                  }
-                }
-                return {
-                  cues: finalCues,
-                  timingSource: 'ai-word',
-                  confidence: 0.9,
-                  modelUsed: 'gemini-3.5-transcribe',
-                  transcriptWordCount: wordAnns.length,
-                  matchedCount: wordAnns.length,
-                  totalCount: wordAnns.length,
-                  recoveredGapLines: recoveredCount,
-                };
-              }
-              transcribeError = `transcribe missed ${Math.round(missedVocalSec)}s of vocals — switching to full-song chunked aligner`;
-              bestResult = {
-                cues: builtScored.cues,
-                timingSource: 'ai-word',
-                confidence: 0.55,
-                modelUsed: 'gemini-3.5-transcribe',
-                transcriptWordCount: wordAnns.length,
-                matchedCount: wordAnns.length,
-                totalCount: wordAnns.length,
-              };
-            } else {
-              transcribeError = `word timestamps burst-collapsed (${builtScored.medianCps} cps) — switching to multimodal audio aligner`;
-            }
-          } else {
-            const aligned = alignCuesToTranscriptWords(cues, wordAnns, effDurationSec, {
-              trustGuideWindows,
-              vocalEnvelope: vocalEnv,
-            });
-            if (aligned.confidence >= 0.42 && aligned.timingQuality !== 'collapsed') {
-              return {
-                cues: aligned.cues,
-                timingSource: 'ai-word',
-                confidence: aligned.confidence,
-                modelUsed: 'gemini-3.5-transcribe',
-                transcriptWordCount: wordAnns.length,
-                matchedCount: aligned.matchedCount,
-                totalCount: aligned.totalCount,
-              };
-            }
-            if (aligned.timingQuality === 'collapsed') {
-              transcribeError = `word timestamps burst-collapsed (${aligned.medianCps} cps) — switching to multimodal audio aligner`;
-            } else {
-              bestResult = {
-                cues: aligned.cues,
-                timingSource: 'ai-word',
-                confidence: aligned.confidence,
-                modelUsed: 'gemini-3.5-transcribe',
-                transcriptWordCount: wordAnns.length,
-                matchedCount: aligned.matchedCount,
-                totalCount: aligned.totalCount,
-              };
-            }
+        if (tRes.ok) {
+          const tJson = await tRes.json();
+          const wordAnns = extractWordAnnotations(tJson);
+          if (wordAnns.length >= 4) {
+            transcribeWords = wordAnns;
+            transcribeModelUsed = tModel;
+            break;
           }
+          transcribeError = `${tModel} returned ${wordAnns.length} words (likely instrumental or quiet vocals)`;
+          break;
+        } else {
+          transcribeError = await tRes.text().catch(() => `HTTP ${tRes.status}`);
         }
-      } else {
-        transcribeError = await tRes.text().catch(() => `HTTP ${tRes.status}`);
+      }
+
+      if (transcribeWords.length >= 4 && cues.length > 0) {
+        const aligned = alignCuesToTranscriptWords(cues, transcribeWords, effDurationSec, {
+          trustGuideWindows,
+          vocalEnvelope: vocalEnv,
+        });
+        if (aligned.confidence >= 0.42 && aligned.timingQuality !== 'collapsed') {
+          const notePack = includeNotes
+            ? await generateNotesFromAudio(audioInputPart)
+            : { noteCues: [], musicalKey: '', bpm: null };
+          return {
+            cues: aligned.cues,
+            noteCues: notePack.noteCues,
+            musicalKey: notePack.musicalKey,
+            bpm: notePack.bpm,
+            isInstrumental: false,
+            timingSource: 'ai-word',
+            confidence: aligned.confidence,
+            modelUsed: transcribeModelUsed || 'gemini-transcribe-1',
+            transcriptWordCount: transcribeWords.length,
+            matchedCount: aligned.matchedCount,
+            totalCount: aligned.totalCount,
+          };
+        }
+        if (aligned.timingQuality === 'collapsed') {
+          transcribeError = `word timestamps burst-collapsed (${aligned.medianCps} cps) — switching to multimodal audio aligner`;
+        } else {
+          bestResult = {
+            cues: aligned.cues,
+            timingSource: 'ai-word',
+            confidence: aligned.confidence,
+            modelUsed: transcribeModelUsed || 'gemini-transcribe-1',
+            transcriptWordCount: transcribeWords.length,
+            matchedCount: aligned.matchedCount,
+            totalCount: aligned.totalCount,
+          };
+        }
       }
     } catch (e) {
       transcribeError = e?.message || 'transcribe unavailable';
     }
 
-    // Pass 2: Multimodal Gemini audio alignment (precise line start/end seconds + chunked zero-skip transcription!)
+    // Pass 2: Multimodal Gemini (`gemini-helium`) listens directly to the audio for BOTH exact lyrics AND musical notes!
     if (cues.length === 0) {
-      // For songs > 105s when FFmpeg is available, transcribe in overlapping ~80s chunks so Gemini
-      // NEVER skips mid-song verses or hits output token truncation!
-      if (effDurationSec > 105 && findFfmpegBinary()) {
-        const chunkMs = 80000;
+      let merged = [];
+      let mergedNotes = [];
+      let detectedLang = 'auto';
+      let musicalKey = '';
+      let bpm = null;
+      let lastModelUsed = multimodalModels[0];
+      let sawLyrics = false;
+
+      if (effDurationSec > 85 && findFfmpegBinary()) {
+        const chunkMs = 60000;
         const overlapMs = 5000;
-        let merged = [];
-        let detectedLang = 'auto';
-        let lastModelUsed = multimodalModels[0];
 
         for (let s = 0; s < maxAudioMs; s += chunkMs) {
           const wStart = s === 0 ? 0 : Math.max(0, s - overlapMs);
@@ -901,46 +1199,36 @@ export async function syncLyricsWithAudio({
           const seg = await transcribeAudioWindow(wStart, wEnd);
           if (seg.cues.length > 0) {
             merged = mergeRecoveredCues(merged, seg.cues, maxAudioMs);
+            if (seg.hasLyrics) sawLyrics = true;
           }
-          if (seg.language && detectedLang === 'auto') detectedLang = seg.language;
+          if (seg.noteCues.length > 0) {
+            mergedNotes = mergeNoteCues(mergedNotes, seg.noteCues, maxAudioMs);
+          }
+          if (seg.language && seg.language !== 'instrumental' && detectedLang === 'auto') {
+            detectedLang = seg.language;
+          }
+          if (!musicalKey && seg.musicalKey) musicalKey = seg.musicalKey;
+          if (!bpm && seg.bpm) bpm = seg.bpm;
           if (seg.modelUsed) lastModelUsed = seg.modelUsed;
           if (wEnd >= maxAudioMs) break;
         }
-
-        if (merged.length > 0) {
-          const rec = await recoverGapsIfAny(merged);
-          const finalMerged = rec.cues;
-          if (detectedLang === 'auto' && rec.language) detectedLang = rec.language;
-          const refinedChunked = await refineCuesWithAudioCadence(finalMerged, audioPath).catch(() => ({
-            cues: finalMerged,
-          }));
-          return {
-            cues: refinedChunked.cues,
-            sourceLanguage: detectedLang,
-            timingSource: 'ai-line',
-            confidence: 0.86,
-            modelUsed: lastModelUsed,
-            recoveredGapLines: rec.recoveredCount,
-          };
-        }
-      }
-
-      // Single-shot transcription for shorter songs (<= 105s) or when FFmpeg is absent, followed by vocal-gap recovery!
-      const { parsed, modelUsed } = await callInteractionWithFallback({
-        apiKey: cleanKey,
-        endpoint: V1BETA_INTERACTIONS,
-        models: multimodalModels,
-        timeoutMs: 120000,
-        expectJson: true,
-        buildBody: (activeModel) => {
-          const body = {
+      } else {
+        const { parsed, modelUsed } = await callInteractionWithFallback({
+          apiKey: cleanKey,
+          endpoint: V1BETA_INTERACTIONS,
+          models: multimodalModels,
+          timeoutMs: 120000,
+          expectJson: true,
+          buildBody: (activeModel) => ({
             model: activeModel,
             system_instruction:
-              'You are a precision karaoke lyric aligner. Listen to the entire song audio carefully from 0.0s to the end and transcribe EVERY sung line in its original language with exact vocal start and end timestamps in seconds (decimal precision like 14.3). Do NOT skip verses, bridges, or repeated choruses. Skip purely instrumental intros/breaks. Never invent lyrics that are not sung.',
+              'You are a precision AI karaoke lyricist and music transcriber. Listen to the entire song audio carefully from 0.0s to the end.\n' +
+              '1) LYRICS (`lines`): Transcribe EVERY real sung/rapped line verbatim in its original language with exact `start`, `end`, and optional `mid` timestamps in seconds. Do NOT skip verses, bridges, or repeated choruses. Do NOT invent lyrics or emit `[Music]` tags — if the song has NO lyrics at all (purely instrumental), set `hasLyrics: false` and `lines: []`.\n' +
+              '2) MUSICAL NOTES (`notes`): ALWAYS transcribe continuous synced musical melody notes (scientific pitch like ["E4","G4","A4","B4"]), active chord (e.g. "Em7"), lead instrument, and section every 2.5–5 seconds across the entire song.',
             input: [
               {
                 type: 'text',
-                text: `Song: "${title || 'Unknown'}". ${styleTags ? `Style: ${styleTags}. ` : ''}${effDurationSec ? `Total duration: ${effDurationSec.toFixed(1)} seconds. ` : ''}Return every accurate sung line with start/end seconds.`,
+                text: `Song: "${title || 'Unknown'}". ${styleTags ? `Style: ${styleTags}. ` : ''}${effDurationSec ? `Total duration: ${effDurationSec.toFixed(1)} seconds. ` : ''}Return exact sung lines (if any), musicalKey, bpm, and synced musical notes across the entire song.`,
               },
               audioInputPart,
             ],
@@ -954,43 +1242,135 @@ export async function syncLyricsWithAudio({
               ...(MODEL_THINKING_LEVELS[activeModel] ? { thinking_level: MODEL_THINKING_LEVELS[activeModel] } : {}),
             },
             store: false,
-          };
-          return body;
-        },
-      });
+          }),
+        });
 
-      const outCues = (parsed.lines || [])
-        .filter((l) => l && typeof l.text === 'string' && l.text.trim())
-        .map((l, idx) => {
-          const s = Math.max(0, Math.min(maxAudioMs - 300, Math.round(Number(l.start) * 1000)));
-          const e = Math.max(s + 350, Math.min(maxAudioMs, Math.round(Number(l.end) * 1000)));
-          return {
-            id: idx,
-            text: l.text.trim(),
-            section: String(l.section || '').trim(),
-            sectionShort: '',
-            sectionNote: '',
-            intensity: /chorus/i.test(l.section || '') ? 'peak' : 'normal',
-            startMs: s,
-            endMs: e,
-            vocalStartMs: s,
-            vocalEndMs: e,
-            beats: null,
-            words: null,
-          };
-        })
-        .sort((a, b) => a.startMs - b.startMs);
+        lastModelUsed = modelUsed;
+        if (parsed?.language && parsed.language !== 'instrumental') detectedLang = parsed.language;
+        if (parsed?.musicalKey) musicalKey = String(parsed.musicalKey).trim();
+        if (Number.isFinite(Number(parsed?.bpm)) && Number(parsed.bpm) >= 40 && Number(parsed.bpm) <= 240) {
+          bpm = Math.round(Number(parsed.bpm));
+        }
 
-      const rec = await recoverGapsIfAny(outCues);
-      const refinedEmpty = await refineCuesWithAudioCadence(rec.cues, audioPath).catch(() => ({
-        cues: rec.cues,
-      }));
+        merged = (parsed?.lines || [])
+          .filter((l) => l && typeof l.text === 'string' && l.text.trim() && !isNonLyricNoise(l.text))
+          .map((l, idx) => {
+            const s = Math.max(0, Math.min(maxAudioMs - 300, Math.round(Number(l.start) * 1000)));
+            const e = Math.max(s + 350, Math.min(maxAudioMs, Math.round(Number(l.end) * 1000)));
+            const m = typeof l.mid === 'number' && Number.isFinite(l.mid) ? Math.round(l.mid * 1000) : null;
+            const hasMid = m !== null && m > s + 120 && m < e - 120;
+            return {
+              id: idx,
+              text: l.text.trim(),
+              section: String(l.section || '').trim(),
+              sectionShort: '',
+              sectionNote: '',
+              intensity: /chorus/i.test(l.section || '') ? 'peak' : 'normal',
+              startMs: s,
+              endMs: e,
+              vocalStartMs: s,
+              vocalEndMs: e,
+              beats: hasMid
+                ? [
+                    { timeMs: s, progress: 0 },
+                    { timeMs: m, progress: 0.5 },
+                    { timeMs: e, progress: 1 },
+                  ]
+                : null,
+              ...(hasMid ? { beatsOrigin: 'syllable' } : {}),
+              words: null,
+            };
+          })
+          .sort((a, b) => a.startMs - b.startMs);
+        sawLyrics = merged.length > 0 && parsed?.hasLyrics !== false;
+        mergedNotes = normalizeNoteCues(parsed?.notes || [], maxAudioMs, 0);
+      }
+
+      // If AI detected NO lyrics at all -> pure instrumental! Ensure rich full-song notes and return Notes Only!
+      if (merged.length === 0 || !sawLyrics) {
+        if (transcribeWords.length >= 12) {
+          const builtRaw = buildCuesFromTranscriptWords(transcribeWords);
+          const builtScored = repairAndScoreWordTimings(builtRaw, effDurationSec);
+          if (builtScored.cues.length >= 3 && builtScored.timingQuality !== 'collapsed') {
+            if (mergedNotes.length === 0 && includeNotes) {
+              const np = await generateNotesFromAudio(audioInputPart);
+              mergedNotes = np.noteCues;
+              musicalKey = musicalKey || np.musicalKey;
+              bpm = bpm || np.bpm;
+            }
+            return {
+              cues: builtScored.cues,
+              noteCues: mergedNotes,
+              musicalKey,
+              bpm,
+              isInstrumental: false,
+              sourceLanguage: detectedLang,
+              timingSource: 'ai-word',
+              confidence: 0.88,
+              modelUsed: transcribeModelUsed || lastModelUsed,
+              transcriptWordCount: transcribeWords.length,
+            };
+          }
+        }
+
+        if (mergedNotes.length < 4 && includeNotes) {
+          const np = await generateNotesFromAudio(audioInputPart);
+          if (np.noteCues.length > mergedNotes.length) mergedNotes = np.noteCues;
+          musicalKey = musicalKey || np.musicalKey;
+          bpm = bpm || np.bpm;
+        }
+        return {
+          cues: [],
+          noteCues: mergedNotes,
+          musicalKey,
+          bpm,
+          isInstrumental: true,
+          sourceLanguage: 'instrumental',
+          timingSource: 'ai-instrumental',
+          confidence: 0.92,
+          modelUsed: lastModelUsed,
+        };
+      }
+
+      // Recover any uncovered vocal gaps via AI
+      const rec = await recoverGapsIfAny(merged);
+      let finalCues = rec.cues;
+      if (detectedLang === 'auto' && rec.language) detectedLang = rec.language;
+
+      // Lock Gemini Helium's verbatim lyric lines onto `gemini-transcribe-1`'s exact millisecond word timestamps!
+      let finalTimingSource = 'ai-line';
+      let finalConfidence = 0.88;
+      let finalModel = lastModelUsed;
+      if (transcribeWords.length >= 6) {
+        const locked = alignCuesToTranscriptWords(finalCues, transcribeWords, effDurationSec, {
+          trustGuideWindows: true,
+          vocalEnvelope: vocalEnv,
+        });
+        if (locked.confidence >= 0.45 && locked.timingQuality !== 'collapsed') {
+          finalCues = locked.cues;
+          finalTimingSource = 'ai-word';
+          finalConfidence = Math.max(0.88, locked.confidence);
+          finalModel = `${lastModelUsed}+${transcribeModelUsed || 'gemini-transcribe-1'}`;
+        }
+      }
+
+      if (mergedNotes.length === 0 && includeNotes) {
+        const np = await generateNotesFromAudio(audioInputPart);
+        mergedNotes = np.noteCues;
+        musicalKey = musicalKey || np.musicalKey;
+        bpm = bpm || np.bpm;
+      }
+
       return {
-        cues: refinedEmpty.cues,
-        sourceLanguage: parsed.language || rec.language || 'auto',
-        timingSource: 'ai-line',
-        confidence: 0.84,
-        modelUsed,
+        cues: finalCues,
+        noteCues: mergedNotes,
+        musicalKey,
+        bpm,
+        isInstrumental: false,
+        sourceLanguage: detectedLang,
+        timingSource: finalTimingSource,
+        confidence: finalConfidence,
+        modelUsed: finalModel,
         recoveredGapLines: rec.recoveredCount,
       };
     }
@@ -1134,12 +1514,230 @@ export async function syncLyricsWithAudio({
       }
     }
 
-    const refined = await refineCuesWithAudioCadence(out, audioPath).catch(() => ({ cues: out }));
+    const notePack = includeNotes
+      ? await generateNotesFromAudio(audioInputPart)
+      : { noteCues: [], musicalKey: '', bpm: null };
     return {
-      cues: refined.cues,
+      cues: out,
+      noteCues: notePack.noteCues,
+      musicalKey: notePack.musicalKey,
+      bpm: notePack.bpm,
+      isInstrumental: false,
       sourceLanguage: parsed.language || 'auto',
       timingSource: 'ai-line',
       confidence: Number((timingByIdx.size / cues.length).toFixed(3)),
+      modelUsed,
+    };
+  } finally {
+    if (uploadedFile?.name) {
+      await deleteGeminiFile(cleanKey, uploadedFile.name);
+    }
+  }
+}
+
+/**
+ * Generates synced musical note phrases (`noteCues`), musical key, BPM, and instrumental detection
+ * directly from the song's real audio (or YouTube video URL) using Gemini multimodal audio!
+ */
+export async function generateNotesWithAi({
+  apiKey,
+  model = 'gemini-helium',
+  audioPath = '',
+  mimeType = '',
+  videoId = '',
+  durationSec = 0,
+  title = '',
+  styleTags = '',
+}) {
+  const cleanKey = String(apiKey || '').trim();
+  if (!cleanKey) {
+    const err = new Error('Missing Gemini API key. Open Settings to save your key first.');
+    err.code = 'NO_KEY';
+    throw err;
+  }
+
+  const hasAudioFile = Boolean(audioPath && fs.existsSync(audioPath));
+  if (!hasAudioFile && !videoId) {
+    throw new Error('Attach or download audio first to generate musical notes with AI.');
+  }
+
+  const multimodalModels = getFallbackChain(model, true);
+  const vocalEnv = hasAudioFile ? await extractAudioVocalEnvelope(audioPath).catch(() => null) : null;
+  const effDurationSec =
+    durationSec > 0 ? durationSec : vocalEnv?.durationMs ? vocalEnv.durationMs / 1000 : 0;
+  const maxAudioMs = effDurationSec > 0 ? Math.round(effDurationSec * 1000) : 600000;
+
+  const notesSchema = {
+    type: 'object',
+    properties: {
+      hasLyrics: { type: 'boolean', description: 'True if human sung/rapped lyrics are present; false if purely instrumental.' },
+      musicalKey: { type: 'string', description: 'Detected musical key (e.g. "C minor", "G major").' },
+      bpm: { type: 'integer', description: 'Detected tempo in BPM.' },
+      notes: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            start: { type: 'number', description: 'Phrase start second relative to 0.0s of this clip.' },
+            end: { type: 'number', description: 'Phrase end second relative to 0.0s of this clip.' },
+            notes: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Melody/riff musical pitch notes in scientific notation (e.g. ["E4","G4","A4","B4"]).',
+            },
+            chord: { type: 'string', description: 'Active chord symbol (e.g. "Am7", "Fmaj7", "C", "G").' },
+            instrument: { type: 'string', description: 'Lead instrument (e.g. "Piano", "Guitar", "Synth Lead", "Strings", "Bass").' },
+            section: { type: 'string', description: 'Section name (e.g. "Intro", "Verse", "Chorus", "Solo", "Outro").' },
+            intensity: { type: 'string', enum: ['soft', 'normal', 'peak'] },
+            motif: { type: 'string', description: 'Short 2-5 word musical phrasing hint.' },
+          },
+          required: ['start', 'end', 'notes', 'chord', 'instrument'],
+        },
+      },
+    },
+    required: ['notes'],
+  };
+
+  if (hasAudioFile && effDurationSec > 95 && findFfmpegBinary()) {
+    const chunkMs = 75000;
+    const overlapMs = 4000;
+    let allNotes = [];
+    let musicalKey = '';
+    let bpm = null;
+    let anyLyrics = false;
+    let lastModel = multimodalModels[0];
+
+    for (let s = 0; s < maxAudioMs; s += chunkMs) {
+      const wStart = s === 0 ? 0 : Math.max(0, s - overlapMs);
+      const wEnd = Math.min(maxAudioMs, s + chunkMs);
+      if (wEnd - wStart < 3000) break;
+      const slicePath = await extractAudioSlice(audioPath, wStart, wEnd);
+      if (!slicePath) continue;
+      try {
+        const sliceB64 = fs.readFileSync(slicePath).toString('base64');
+        const winDurSec = Math.max(1, (wEnd - wStart) / 1000);
+        const { parsed, modelUsed } = await callInteractionWithFallback({
+          apiKey: cleanKey,
+          endpoint: V1BETA_INTERACTIONS,
+          models: multimodalModels,
+          timeoutMs: 95000,
+          expectJson: true,
+          buildBody: (activeModel) => ({
+            model: activeModel,
+            system_instruction:
+              'You are a master musician and audio pitch transcriber. Listen carefully to EVERY second of this audio clip and transcribe the real synced melody pitch notes (e.g. ["C4","D4","E4","G4"]), active chord progression, lead instrument, and section every 2.5–5 seconds relative to 0.0s of THIS clip. Track the actual music accurately.',
+            input: [
+              {
+                type: 'text',
+                text: `Song: "${title || 'Track'}". ${styleTags ? `Style: ${styleTags}. ` : ''}Clip is ${winDurSec.toFixed(1)}s (${(wStart / 1000).toFixed(1)}s–${(wEnd / 1000).toFixed(1)}s). Output musicalKey, bpm, hasLyrics, and synced musical notes.`,
+              },
+              { type: 'audio', data: sliceB64, mime_type: 'audio/mpeg' },
+            ],
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: notesSchema,
+            },
+            generation_config: {
+              max_output_tokens: 6144,
+              ...(MODEL_THINKING_LEVELS[activeModel] ? { thinking_level: MODEL_THINKING_LEVELS[activeModel] } : {}),
+            },
+            store: false,
+          }),
+        });
+        lastModel = modelUsed;
+        if (parsed?.hasLyrics === true) anyLyrics = true;
+        if (!musicalKey && parsed?.musicalKey) musicalKey = String(parsed.musicalKey).trim();
+        if (!bpm && Number.isFinite(Number(parsed?.bpm)) && Number(parsed.bpm) >= 40 && Number(parsed.bpm) <= 240) {
+          bpm = Math.round(Number(parsed.bpm));
+        }
+        allNotes = mergeNoteCues(allNotes, normalizeNoteCues(parsed?.notes || [], maxAudioMs, wStart), maxAudioMs);
+      } finally {
+        try {
+          if (fs.existsSync(slicePath)) fs.unlinkSync(slicePath);
+        } catch {}
+      }
+      if (wEnd >= maxAudioMs) break;
+    }
+
+    return {
+      noteCues: allNotes,
+      musicalKey,
+      bpm,
+      isInstrumental: !anyLyrics,
+      modelUsed: lastModel,
+    };
+  }
+
+  let uploadedFile = null;
+  let mediaPart = null;
+  try {
+    if (hasAudioFile) {
+      const audioMime = normalizeAudioMime(audioPath, mimeType);
+      const stat = fs.statSync(audioPath);
+      try {
+        uploadedFile = await uploadFileToGemini(cleanKey, audioPath, audioMime);
+        mediaPart = {
+          type: 'audio',
+          uri: uploadedFile.uri,
+          mime_type: uploadedFile.mimeType || audioMime,
+        };
+      } catch {
+        if (stat.size > 16 * 1024 * 1024) {
+          throw new Error('Audio file exceeds 16 MB and Files API upload failed.');
+        }
+        mediaPart = {
+          type: 'audio',
+          data: fs.readFileSync(audioPath).toString('base64'),
+          mime_type: audioMime,
+        };
+      }
+    } else {
+      mediaPart = {
+        type: 'video',
+        uri: `https://www.youtube.com/watch?v=${videoId}`,
+        resolution: 'low',
+      };
+    }
+
+    const { parsed, modelUsed } = await callInteractionWithFallback({
+      apiKey: cleanKey,
+      endpoint: V1BETA_INTERACTIONS,
+      models: multimodalModels,
+      timeoutMs: 110000,
+      expectJson: true,
+      buildBody: (activeModel) => ({
+        model: activeModel,
+        system_instruction:
+          'You are a master musician and audio pitch transcriber. Listen carefully to the entire song from 0.0s to the end and transcribe continuous synced musical melody notes (scientific pitch like ["C4","E4","G4","A4"]), active chord symbols, lead instruments, and sections every 2.5–5 seconds. Also identify musicalKey, bpm, and whether human sung lyrics are present.',
+        input: [
+          {
+            type: 'text',
+            text: `Song: "${title || 'Track'}". ${styleTags ? `Style: ${styleTags}. ` : ''}${effDurationSec ? `Duration: ${effDurationSec.toFixed(1)}s. ` : ''}Return musicalKey, bpm, hasLyrics, and continuous synced musical notes across the entire song.`,
+          },
+          mediaPart,
+        ],
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: notesSchema,
+        },
+        generation_config: {
+          max_output_tokens: 8192,
+          ...(MODEL_THINKING_LEVELS[activeModel] ? { thinking_level: MODEL_THINKING_LEVELS[activeModel] } : {}),
+        },
+        store: false,
+      }),
+    });
+
+    return {
+      noteCues: normalizeNoteCues(parsed?.notes || [], maxAudioMs, 0),
+      musicalKey: String(parsed?.musicalKey || '').trim(),
+      bpm:
+        Number.isFinite(Number(parsed?.bpm)) && Number(parsed.bpm) >= 40 && Number(parsed.bpm) <= 240
+          ? Math.round(Number(parsed.bpm))
+          : null,
+      isInstrumental: parsed?.hasLyrics === false,
       modelUsed,
     };
   } finally {
@@ -1155,7 +1753,7 @@ export async function syncLyricsWithAudio({
  */
 export async function transcribeYouTubeAudio({
   apiKey,
-  model = 'gemini-3.5-flash-lite',
+  model = 'gemini-helium',
   videoId,
   videoTitle = '',
   durationSec = 0,
@@ -1168,8 +1766,8 @@ export async function transcribeYouTubeAudio({
   }
 
   const models = getFallbackChain(model, true);
-  // Tight 75s clips with 5s overlap + 8192 output tokens so Gemini NEVER truncates or skips mid-song verses!
-  const clipLen = 75;
+  // Tight 60s clips with 5s overlap + 8192 output tokens so Gemini NEVER truncates or skips mid-song verses!
+  const clipLen = 60;
   const overlapSec = 5;
   const totalSec = durationSec > 0 ? Math.min(durationSec, 1200) : 0;
   const clips = [];
@@ -1188,7 +1786,10 @@ export async function transcribeYouTubeAudio({
   const schema = {
     type: 'object',
     properties: {
-      language: { type: 'string', description: 'ISO 639-1 code of the primary sung/spoken language.' },
+      hasLyrics: { type: 'boolean', description: 'True if human sung lyrics exist in this clip; false if purely instrumental.' },
+      language: { type: 'string', description: 'ISO 639-1 code of the primary sung/spoken language, or "instrumental".' },
+      musicalKey: { type: 'string', description: 'Detected musical key (e.g. "C minor", "G major").' },
+      bpm: { type: 'integer', description: 'Detected tempo in BPM.' },
       lines: {
         type: 'array',
         items: {
@@ -1207,15 +1808,36 @@ export async function transcribeYouTubeAudio({
           required: ['start', 'end', 'original', 'english', 'phonetic'],
         },
       },
+      notes: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            start: { type: 'number' },
+            end: { type: 'number' },
+            notes: { type: 'array', items: { type: 'string' } },
+            chord: { type: 'string' },
+            instrument: { type: 'string' },
+            section: { type: 'string' },
+            intensity: { type: 'string', enum: ['soft', 'normal', 'peak'] },
+            motif: { type: 'string' },
+          },
+          required: ['start', 'end', 'notes', 'chord', 'instrument'],
+        },
+      },
     },
-    required: ['lines'],
+    required: ['lines', 'notes'],
   };
 
   const allCues = [];
+  let allNoteCues = [];
   const englishMap = {};
   const phoneticMap = {};
   let detectedLang = 'auto';
+  let musicalKey = '';
+  let bpm = null;
   let lastModel = models[0];
+  const maxAudioMs = totalSec > 0 ? totalSec * 1000 : 600000;
 
   for (const clip of clips) {
     const videoPart = {
@@ -1242,11 +1864,13 @@ export async function transcribeYouTubeAudio({
         const body = {
           model: activeModel,
           system_instruction:
-            'Listen carefully to EVERY second of vocals/speech in this YouTube video clip from 0.0s to the end and return accurate timestamped 2–5 second lyric lines without skipping any verse, bridge, or repeated chorus. For each line provide: (1) `original` in its exact native script/language, (2) `english` meaning translation, and (3) `phonetic` respelling using plain everyday English letters and hyphens so an English speaker reading aloud sounds just like the singer (NEVER use IPA symbols; keep one space per spoken word). Timestamps start at 0.0 relative to this clip. Skip purely instrumental silence.',
+            'Listen carefully to EVERY second of audio in this YouTube clip from 0.0s to the end.\n' +
+            '1) LYRICS (`lines`): Transcribe EVERY real sung/rapped line verbatim with accurate timestamps (relative to 0.0s of this clip), `original`, `english`, and plain-English `phonetic` (no IPA). If there are NO sung lyrics (pure instrumental), set `hasLyrics: false` and `lines: []`.\n' +
+            '2) MUSICAL NOTES (`notes`): ALWAYS output continuous synced musical melody notes (e.g. ["E4","G4","A4","B4"]), active chord (e.g. "Em7"), lead instrument, and section every 2.5–5 seconds across the clip.',
           input: [
             {
               type: 'text',
-              text: `${videoTitle ? `Video title: "${videoTitle}". ` : ''}Transcribe EVERY sung line in this clip with original, english, and sounds-like phonetic English lines.`,
+              text: `${videoTitle ? `Video title: "${videoTitle}". ` : ''}Transcribe EVERY sung line (if any) AND continuous synced musical notes, musicalKey, and bpm in this clip.`,
             },
             videoPart,
           ],
@@ -1266,9 +1890,22 @@ export async function transcribeYouTubeAudio({
     });
 
     lastModel = modelUsed;
-    if (parsed.language && detectedLang === 'auto') detectedLang = parsed.language;
+    if (parsed.language && parsed.language !== 'instrumental' && detectedLang === 'auto') {
+      detectedLang = parsed.language;
+    }
+    if (!musicalKey && parsed.musicalKey) musicalKey = String(parsed.musicalKey).trim();
+    if (!bpm && Number.isFinite(Number(parsed.bpm)) && Number(parsed.bpm) >= 40 && Number(parsed.bpm) <= 240) {
+      bpm = Math.round(Number(parsed.bpm));
+    }
 
     const offsetMs = clip.unclipped ? 0 : clip.startSec * 1000;
+    if (Array.isArray(parsed.notes) && parsed.notes.length > 0) {
+      allNoteCues = mergeNoteCues(
+        allNoteCues,
+        normalizeNoteCues(parsed.notes, maxAudioMs, offsetMs),
+        maxAudioMs
+      );
+    }
     const dedupeBeforeMs = clip.dedupeBeforeMs || 0;
     for (const row of parsed.lines || []) {
       const orig = String(row?.original || '').trim();
@@ -1370,9 +2007,13 @@ export async function transcribeYouTubeAudio({
 
   return {
     cues: allCues,
+    noteCues: allNoteCues,
+    musicalKey,
+    bpm,
+    isInstrumental: allCues.length === 0,
     englishMap,
     phoneticMap,
-    sourceLanguage: detectedLang,
+    sourceLanguage: allCues.length === 0 ? 'instrumental' : detectedLang,
     modelUsed: lastModel,
   };
 }

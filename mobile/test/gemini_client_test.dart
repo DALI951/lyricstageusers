@@ -104,7 +104,7 @@ void main() {
       client: mock,
     );
 
-    expect(seenModels, ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']);
+    expect(seenModels, ['gemini-3.5-flash-lite', 'gemini-helium']);
     expect(out['0'], 'Translated line');
   });
 

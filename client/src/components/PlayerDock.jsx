@@ -30,6 +30,11 @@ import {
 } from 'lucide-react';
 import { formatTime } from '../lib/karaoke.js';
 import { api } from '../lib/api.js';
+import {
+  formatOriginLabel,
+  formatVersionBadge,
+  isSongOutdatedEngine,
+} from '../lib/lyrics-engine-ui.js';
 
 const SPEEDS = [0.75, 0.85, 1, 1.1, 1.25];
 
@@ -75,7 +80,8 @@ export default function PlayerDock({
   onResetOffset,
   onStartTapSync,
   onRunAiSync,
-  onRefetchYtCaptions = null,
+  onGenerateNotes = null,
+  onOpenRescanStudio = null,
   onAttachAudio,
   onImportSubtitles,
   onOpenEdit,
@@ -468,6 +474,38 @@ export default function PlayerDock({
                   </div>
                   <p className="pop-hint">Shortcuts: <kbd>[</kbd> earlier · <kbd>]</kbd> later</p>
 
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 8,
+                      padding: '6px 8px',
+                      marginTop: 6,
+                      borderRadius: 8,
+                      background: 'rgba(255,255,255,0.05)',
+                      fontSize: 11.5,
+                    }}
+                  >
+                    <span style={{ opacity: 0.78 }}>
+                      Source: <strong>{formatOriginLabel(song.lyricsOrigin, song.timingSource)}</strong>
+                    </span>
+                    <span
+                      style={{
+                        padding: '1px 7px',
+                        borderRadius: 999,
+                        fontSize: 10.5,
+                        fontWeight: 700,
+                        background: isSongOutdatedEngine(song)
+                          ? 'rgba(251,191,36,0.18)'
+                          : 'rgba(16,185,129,0.2)',
+                        color: isSongOutdatedEngine(song) ? '#fde68a' : '#6ee7b7',
+                      }}
+                    >
+                      {formatVersionBadge(song.lyricsEngineVersion)}
+                    </span>
+                  </div>
+
                   <div className="pop-divider" />
 
                   <button
@@ -476,33 +514,49 @@ export default function PlayerDock({
                     disabled={Boolean(busyAction)}
                     onClick={() => {
                       setSyncMenuOpen(false);
-                      onRunAiSync({ forceAi: Boolean(song.audioFile) });
+                      onRunAiSync({ forceAi: true });
                     }}
+                    title="Gemini AI listens directly to the audio to transcribe exact lyrics, lock word timing, and generate musical notes"
                   >
                     <Wand2 size={15} />
                     <span>
                       {busyAction === 'sync'
-                        ? song.source === 'youtube' && !song.audioFile
-                          ? 'Fetching subtitles…'
-                          : 'Word-Syncing Vocals (AI)…'
-                        : song.source === 'youtube' && !song.audioFile
-                          ? 'Re-Sync YouTube Subtitles'
-                          : 'AI Word-Sync to Audio'}
+                        ? 'AI Listening & Syncing…'
+                        : 'AI Sync Lyrics & Notes'}
                     </span>
                   </button>
 
-                  {song.source === 'youtube' && song.audioFile && onRefetchYtCaptions && (
+                  {onGenerateNotes && (
                     <button
                       type="button"
                       className="pop-action-item"
                       disabled={Boolean(busyAction)}
                       onClick={() => {
                         setSyncMenuOpen(false);
-                        onRefetchYtCaptions();
+                        onGenerateNotes();
+                      }}
+                      title="Generate synced musical notes, chords, instruments & key with Gemini AI"
+                    >
+                      <Sparkles size={15} />
+                      <span>
+                        {busyAction === 'notes'
+                          ? 'AI Extracting Notes…'
+                          : 'AI Generate Musical Notes'}
+                      </span>
+                    </button>
+                  )}
+
+                  {onOpenRescanStudio && (
+                    <button
+                      type="button"
+                      className="pop-action-item"
+                      onClick={() => {
+                        setSyncMenuOpen(false);
+                        onOpenRescanStudio();
                       }}
                     >
-                      <Captions size={15} />
-                      <span>Re-fetch YouTube Captions</span>
+                      <RotateCw size={15} />
+                      <span>Batch AI Scan Library…</span>
                     </button>
                   )}
 

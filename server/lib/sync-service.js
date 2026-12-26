@@ -503,7 +503,7 @@ export async function hydrateMissingRemoteMedia(
         }
 
         if (Object.keys(patch).length > 0) {
-          let upd = updateSong(s.id, patch);
+          let upd = updateSong(s.id, patch, { touchUpdatedAt: false });
           if (patch.audioFile) {
             const mr = await ensureSongAudioAsMp3AndMirror(s.id, {
               convertToMp3: preferMp3,
@@ -543,7 +543,7 @@ export async function hydrateMissingRemoteMedia(
           }
         }
         if (Object.keys(patch).length > 0) {
-          let upd = updateSong(s.id, patch);
+          let upd = updateSong(s.id, patch, { touchUpdatedAt: false });
           if (patch.audioFile) {
             const mr = await ensureSongAudioAsMp3AndMirror(s.id, {
               convertToMp3: false,

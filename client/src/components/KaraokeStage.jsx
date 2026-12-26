@@ -19,10 +19,14 @@ import {
   X,
 } from 'lucide-react';
 import KaraokeLine from './KaraokeLine.jsx';
+import NotesStage from './NotesStage.jsx';
 import VisualizerCanvas from './VisualizerCanvas.jsx';
 import { computeSongPace, formatTime, resolveTrackText } from '../lib/karaoke.js';
 
-function TimingBadge({ timingSource, syncConfidence }) {
+function TimingBadge({ timingSource, syncConfidence, isInstrumental }) {
+  if (timingSource === 'ai-instrumental' || isInstrumental) {
+    return <span className="meta-pill meta-pill-good">AI Notes · Instrumental</span>;
+  }
   if (timingSource === 'ai-word') {
     const pct = typeof syncConfidence === 'number' ? ` · ${Math.round(syncConfidence * 100)}%` : '';
     return <span className="meta-pill meta-pill-good">AI Word Sync{pct}</span>;
@@ -30,28 +34,13 @@ function TimingBadge({ timingSource, syncConfidence }) {
   if (timingSource === 'ai-line' || timingSource === 'ai-youtube') {
     return <span className="meta-pill meta-pill-good">AI Audio Sync</span>;
   }
-  if (timingSource === 'yt-karaoke') {
-    return <span className="meta-pill meta-pill-good">YT Karaoke Beats</span>;
-  }
-  if (timingSource === 'yt-cc') {
-    return <span className="meta-pill meta-pill-neutral">YT Captions</span>;
-  }
-  if (timingSource === 'yt-asr') {
-    return <span className="meta-pill meta-pill-warn">YT Auto CC</span>;
-  }
-  if (timingSource === 'lrclib') {
-    return <span className="meta-pill meta-pill-good">LRCLIB Synced</span>;
-  }
-  if (timingSource === 'id3-synced') {
-    return <span className="meta-pill meta-pill-good">ID3 Synced</span>;
-  }
   if (timingSource === 'manual') {
     return <span className="meta-pill meta-pill-good">Tap Synced</span>;
   }
   if (timingSource === 'bpm') {
     return <span className="meta-pill meta-pill-warn">BPM Timing</span>;
   }
-  return <span className="meta-pill meta-pill-muted">No Timing</span>;
+  return <span className="meta-pill meta-pill-muted">Not AI Synced</span>;
 }
 
 function GenerativeCover({ title, artist, mood }) {
@@ -93,6 +82,8 @@ export default function KaraokeStage({
   song,
   mood,
   viewMode, // 'stage' | 'subtitle'
+  stageDisplayMode = 'lyrics', // 'lyrics' | 'notes' | 'both'
+  onStageDisplayModeChange = null,
   focusMode,
   primaryTrack,
   secondaryTrack,
@@ -113,7 +104,7 @@ export default function KaraokeStage({
   onPlayThisSong = null,
   onSeekMs,
   onRunAiSync,
-  onFetchLyrics = null,
+  onGenerateNotes = null,
   onDownloadYtAudio = null,
   onSaveMp3 = null,
   onAttachAudio,
@@ -140,6 +131,27 @@ export default function KaraokeStage({
   const [lyricFilter, setLyricFilter] = useState('');
 
   const cues = song?.cues || [];
+  const noteCues = Array.isArray(song?.noteCues) ? song.noteCues : [];
+  const hasNoLyricsAtAll = cues.length === 0;
+  const autoNotesOnly = hasNoLyricsAtAll && (noteCues.length > 0 || Boolean(song?.isInstrumental));
+  const effectiveDisplayMode = autoNotesOnly
+    ? 'notes'
+    : ['lyrics', 'notes', 'both'].includes(stageDisplayMode)
+      ? stageDisplayMode
+      : 'lyrics';
+
+  // Map each lyric cue to the overlapping musical note/chord cue for inline display in "Both" mode
+  const noteForCueMs = useMemo(() => {
+    if (effectiveDisplayMode !== 'both' || noteCues.length === 0) return () => null;
+    return (ms) => {
+      for (let i = 0; i < noteCues.length; i++) {
+        const nc = noteCues[i];
+        if (ms >= (nc.startMs || 0) - 400 && ms <= (nc.endMs || 0) + 400) return nc;
+      }
+      return null;
+    };
+  }, [effectiveDisplayMode, noteCues]);
+
   const songPace = useMemo(() => computeSongPace(cues, song?.bpm), [cues, song?.bpm]);
   const pinnedSet = useMemo(() => new Set(song?.pinnedCueIds || []), [song?.pinnedCueIds]);
   const sectionJumpList = useMemo(() => {
@@ -263,7 +275,7 @@ export default function KaraokeStage({
   const showSyncPrompt =
     song &&
     ((song.timingSource === 'bpm' && hasAudio) ||
-      (cues.length === 0 && (hasAudio || isYouTubeSource)));
+      (cues.length === 0 && noteCues.length === 0 && (hasAudio || isYouTubeSource)));
 
   const isSubtitleMode = viewMode === 'subtitle';
   const ytSubtitleOverlay =
@@ -339,7 +351,11 @@ export default function KaraokeStage({
               {song?.source === 'suno' && song.isPublic === false && (
                 <span className="meta-pill meta-pill-muted">Unlisted</span>
               )}
-              <TimingBadge timingSource={song?.timingSource} syncConfidence={song?.syncConfidence} />
+              <TimingBadge
+                timingSource={song?.timingSource}
+                syncConfidence={song?.syncConfidence}
+                isInstrumental={song?.isInstrumental}
+              />
               {song?.sourceUrl && (
                 <a
                   href={song.sourceUrl}
@@ -423,14 +439,10 @@ export default function KaraokeStage({
                   >
                     <Wand2 size={14} />
                     {busyAction === 'sync'
-                      ? isYouTubeSource
-                        ? 'Fetching captions…'
-                        : 'Listening & syncing…'
-                      : isYouTubeSource
-                        ? 'Fetch Subtitles / AI'
-                        : cues.length === 0
-                          ? 'Transcribe Vocals (AI)'
-                          : 'Sync Lyrics to Audio (AI)'}
+                      ? 'AI listening & syncing…'
+                      : cues.length === 0
+                        ? 'AI Lyrics & Notes'
+                        : 'AI Sync to Audio'}
                   </button>
                 )}
                 {!hasAudio && isYouTubeSource && onDownloadYtAudio && (
@@ -599,10 +611,43 @@ export default function KaraokeStage({
                 </>
               ) : (
                 <span className="muted-label">
-                  {cues.length > 0 ? `${cues.length} lines` : 'Ready for lyrics'}
+                  {effectiveDisplayMode === 'notes'
+                    ? noteCues.length > 0
+                      ? `${noteCues.length} note phrases${song?.musicalKey ? ` · ${song.musicalKey}` : ''}`
+                      : 'Musical Notes'
+                    : cues.length > 0
+                      ? `${cues.length} lines`
+                      : 'AI Audio Ready'}
                 </span>
               )}
             </div>
+
+            {onStageDisplayModeChange && (
+              <div className="stage-mode-switcher" role="tablist" aria-label="Display mode: Lyrics, Notes, or Both">
+                {[
+                  { id: 'lyrics', label: 'Lyrics', disabled: autoNotesOnly },
+                  { id: 'notes', label: 'Notes', disabled: false },
+                  { id: 'both', label: 'Both', disabled: autoNotesOnly },
+                ].map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={effectiveDisplayMode === opt.id}
+                    disabled={opt.disabled}
+                    className={`stage-mode-pill ${effectiveDisplayMode === opt.id ? 'is-active' : ''}`}
+                    title={
+                      opt.disabled
+                        ? 'This track has no lyrics — showing Musical Notes only'
+                        : `Show ${opt.label}`
+                    }
+                    onClick={() => onStageDisplayModeChange(opt.id)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            )}
 
             {countdown && (
               <CountdownDots waitMs={countdown.waitMs} totalGapMs={countdown.totalGapMs} />
@@ -755,7 +800,38 @@ export default function KaraokeStage({
             </div>
           )}
 
-          {/* Scrolling Lyric Stream */}
+          {/* Pinned Live Notes Strip when in "Both" mode */}
+          {effectiveDisplayMode === 'both' && !tapSync.active && (
+            <NotesStage
+              song={song}
+              nowMs={nowMs}
+              isPlaying={isPlaying}
+              hasAudio={hasAudio}
+              busyAction={busyAction}
+              lowEndMode={lowEndMode}
+              variant="strip"
+              onSeekMs={onSeekMs}
+              onGenerateNotes={onGenerateNotes}
+              onRunAiSync={onRunAiSync}
+            />
+          )}
+
+          {/* Dedicated Full Notes Stage when user selects Notes OR song has no lyrics (Instrumental) */}
+          {effectiveDisplayMode === 'notes' && !tapSync.active ? (
+            <NotesStage
+              song={song}
+              nowMs={nowMs}
+              isPlaying={isPlaying}
+              hasAudio={hasAudio}
+              busyAction={busyAction}
+              lowEndMode={lowEndMode}
+              variant="full"
+              onSeekMs={onSeekMs}
+              onGenerateNotes={onGenerateNotes}
+              onRunAiSync={onRunAiSync}
+            />
+          ) : (
+          /* Scrolling Lyric Stream */
           <div
             ref={listRef}
             className="lyrics-scroll"
@@ -765,43 +841,37 @@ export default function KaraokeStage({
             {cues.length === 0 ? (
               <div className="lyrics-empty-state">
                 <div className="empty-orb">♪</div>
-                <h3>No timed lyrics yet</h3>
+                <h3>No AI lyrics or notes yet</h3>
                 <p>
-                  {isYouTubeSource
-                    ? 'Fetch synced lyrics for free via LRCLIB, check YouTube subtitles, or transcribe vocals with Gemini AI.'
-                    : hasAudio
-                      ? 'Fetch free synced lyrics via LRCLIB, let Gemini transcribe vocals with word-level timing, or paste lyrics.'
-                      : 'Paste a lyric block or attach an audio file to start singing.'}
+                  {hasAudio || isYouTubeSource
+                    ? 'Let Gemini AI listen directly to the audio to track exact lyrics, word timing, and musical notes (shows Notes Only automatically if instrumental).'
+                    : 'Attach an audio file or paste lyrics to get started.'}
                 </p>
                 <div className="empty-actions">
-                  {onFetchLyrics && (
-                    <button
-                      type="button"
-                      className="btn-accent"
-                      onClick={onFetchLyrics}
-                      disabled={Boolean(busyAction)}
-                    >
-                      <Sparkles size={15} />
-                      {busyAction === 'fetch-lyrics'
-                        ? 'Searching LRCLIB…'
-                        : 'Fetch Synced Lyrics (Free)'}
-                    </button>
-                  )}
                   {(hasAudio || isYouTubeSource) && (
                     <button
                       type="button"
-                      className={onFetchLyrics ? 'btn-ghost' : 'btn-accent'}
+                      className="btn-accent"
                       onClick={onRunAiSync}
                       disabled={Boolean(busyAction)}
                     >
                       <Wand2 size={16} />
                       {busyAction === 'sync'
-                        ? isYouTubeSource
-                          ? 'Fetching subtitles…'
-                          : 'Listening to vocals…'
-                        : isYouTubeSource
-                          ? 'Load Subtitles (AI if none)'
-                          : 'Generate Lyrics with AI'}
+                        ? 'AI listening to audio…'
+                        : 'AI Sync Lyrics & Notes'}
+                    </button>
+                  )}
+                  {(hasAudio || isYouTubeSource) && onGenerateNotes && (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={onGenerateNotes}
+                      disabled={Boolean(busyAction)}
+                    >
+                      <Music2 size={15} />
+                      {busyAction === 'notes'
+                        ? 'Generating notes…'
+                        : 'Generate Notes Only (AI)'}
                     </button>
                   )}
                   <button type="button" className="btn-ghost" onClick={onOpenEdit}>
@@ -923,6 +993,18 @@ export default function KaraokeStage({
                                 {sText}
                               </span>
                             )}
+                            {effectiveDisplayMode === 'both' && (() => {
+                              const nc = noteForCueMs(cue.startMs);
+                              if (!nc) return null;
+                              return (
+                                <span className="lyric-inline-notes">
+                                  {nc.chord && <strong className="inline-chord">{nc.chord}</strong>}
+                                  {nc.notes?.length > 0 && (
+                                    <span className="inline-note-seq">{nc.notes.slice(0, 6).join(' · ')}</span>
+                                  )}
+                                </span>
+                              );
+                            })()}
                           </span>
                         </button>
                         {!tapSync.active && (
@@ -957,6 +1039,7 @@ export default function KaraokeStage({
               </div>
             )}
           </div>
+          )}
         </section>
       )}
     </div>

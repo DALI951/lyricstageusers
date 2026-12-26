@@ -16,7 +16,10 @@ class GeminiClient {
   static const String filesBaseUrl =
       'https://generativelanguage.googleapis.com/v1beta/';
 
+  static const String interactionsApiRevision = '2026-05-20';
+
   static const Map<String, String?> modelThinkingLevels = {
+    'gemini-helium': 'low',
     'gemini-3.5-flash-lite': 'minimal',
     'gemini-3.1-flash-lite': 'minimal',
     'gemini-4-hydrogen': 'low',
@@ -24,6 +27,7 @@ class GeminiClient {
   };
 
   static const List<String> textFallbackOrder = [
+    'gemini-helium',
     'gemini-3.5-flash-lite',
     'gemini-4-hydrogen',
     'gemini-3.1-flash-lite',
@@ -31,6 +35,7 @@ class GeminiClient {
   ];
 
   static const List<String> multimodalFallbackOrder = [
+    'gemini-helium',
     'gemini-4-hydrogen',
     'gemini-3.5-flash-lite',
     'gemini-3.1-flash-lite',
@@ -207,6 +212,7 @@ class GeminiClient {
                 headers: {
                   'Content-Type': 'application/json',
                   'x-goog-api-key': cleanKey,
+                  'Api-Revision': interactionsApiRevision,
                 },
                 body: jsonEncode(payload),
               )
@@ -361,13 +367,92 @@ class GeminiClient {
     }
   }
 
-  static Future<List<LyricCue>> syncAudioLyrics({
+  static List<NoteCue> normalizeNoteCues(List<dynamic> rawNotes) {
+    final validPitchRe = RegExp(r'^[A-Ga-g](?:#|b|♯|♭)?[0-8]?$');
+    final parsed = <NoteCue>[];
+    for (var i = 0; i < rawNotes.length; i++) {
+      final item = rawNotes[i];
+      if (item is! Map) continue;
+      final map = Map<String, dynamic>.from(item);
+      final rawList = map['notes'] is List ? (map['notes'] as List) : const [];
+      final cleanNotes = <String>[];
+      for (final n in rawList) {
+        final s = (n is Map ? (n['pitch'] ?? n['note'] ?? '') : (n ?? ''))
+            .toString()
+            .trim()
+            .replaceAll('♯', '#')
+            .replaceAll('♭', 'b');
+        if (s.isNotEmpty && validPitchRe.hasMatch(s)) {
+          cleanNotes.add(s[0].toUpperCase() + s.substring(1));
+        }
+      }
+      final chord = (map['chord'] ?? '').toString().trim();
+      final motif = (map['motif'] ?? '').toString().trim();
+      if (cleanNotes.isEmpty && chord.isEmpty && motif.isEmpty) continue;
+      final s = map['startMs'] is num
+          ? (map['startMs'] as num).round().clamp(0, 3600000)
+          : (((map['start'] as num?) ?? 0) * 1000).round().clamp(0, 3600000);
+      final eRaw = map['endMs'] is num
+          ? (map['endMs'] as num).round()
+          : (((map['end'] as num?) ?? ((s / 1000.0) + 2.8)) * 1000).round();
+      final e = eRaw > s + 300 ? eRaw : s + 2400;
+      parsed.add(NoteCue(
+        id: i,
+        startMs: s,
+        endMs: e,
+        notes: cleanNotes.take(16).toList(),
+        chord: chord,
+        instrument: (map['instrument'] ?? 'Melody').toString().trim().isNotEmpty
+            ? (map['instrument'] ?? 'Melody').toString().trim()
+            : 'Melody',
+        section: (map['section'] ?? '').toString().trim(),
+        intensity: (map['intensity'] ?? 'normal').toString().trim(),
+        motif: motif,
+      ));
+    }
+    parsed.sort((a, b) => a.startMs.compareTo(b.startMs));
+    final out = <NoteCue>[];
+    for (var i = 0; i < parsed.length; i++) {
+      final cur = parsed[i];
+      final nextStart = i + 1 < parsed.length ? parsed[i + 1].startMs : null;
+      final endMs = (nextStart != null &&
+              nextStart > cur.startMs + 220 &&
+              cur.endMs > nextStart)
+          ? nextStart
+          : cur.endMs;
+      out.add(NoteCue(
+        id: i,
+        startMs: cur.startMs,
+        endMs: endMs,
+        notes: cur.notes,
+        chord: cur.chord,
+        instrument: cur.instrument,
+        section: cur.section,
+        intensity: cur.intensity,
+        motif: cur.motif,
+      ));
+    }
+    return out;
+  }
+
+  /// Full Pure-AI Audio Analysis (Lyrics + Sound-Locked Timing + Synced Musical Notes + Instrumental Detection).
+  static Future<({
+    List<LyricCue> cues,
+    List<NoteCue> noteCues,
+    bool isInstrumental,
+    String language,
+    String musicalKey,
+    int? bpm,
+    String timingSource,
+    String modelUsed,
+  })> analyzeAudioWithAi({
     required String apiKey,
     required String model,
     required File audioFile,
     required String mimeType,
     required String title,
     String rawLyrics = '',
+    bool includeNotes = true,
     http.Client? client,
   }) async {
     final cleanKey = apiKey.trim();
@@ -404,16 +489,21 @@ class GeminiClient {
     try {
       final hasLines = rawLyrics.trim().isNotEmpty;
       final prompt = hasLines
-          ? 'Listen carefully to the song "$title" and align EVERY sung lyric line below to its exact timestamp in milliseconds from the audio.\n'
-              'Include "midMs" (the exact millisecond where the singer is halfway through the line) whenever the line has a speed change, held note, or breath pause.\n'
+          ? 'Listen carefully to the song "$title".\n'
+              '1) Align EVERY sung lyric line below to its exact timestamp in milliseconds (`startMs`, optional `midMs`, `endMs`) from the audio.\n'
+              '2) Also extract `musicalKey`, `bpm`, and continuous synced musical `notes` (melody pitch notes like ["E4","G4","A4"], `chord`, `instrument`, `section`, `motif`) every 2.5–5 seconds.\n'
               'Lyrics:\n$rawLyrics'
-          : 'Listen carefully to the song "$title" and transcribe ALL sung vocals in their original language with exact timestamps in milliseconds. '
-              'Do not skip verses, and keep each line concise (one sung phrase, <= 10 seconds). '
-              'Include "midMs" when a line speeds up, slows down, or pauses mid-phrase.';
+          : 'Listen carefully to the entire song "$title" from 0ms to the end.\n'
+              '1) LYRICS (`lines`): Transcribe ALL real sung/rapped vocals verbatim in their original language with exact timestamps in milliseconds (`startMs`, optional `midMs`, `endMs`, `section`). Do NOT invent lyrics or output `[Music]` tags — if the song has NO lyrics at all (purely instrumental), set `hasLyrics: false` and `lines: []`.\n'
+              '2) MUSICAL NOTES (`notes`): ALWAYS extract `musicalKey`, `bpm`, and continuous synced musical `notes` (melody pitch notes like ["E4","G4","A4","B4"], `chord`, `instrument`, `section`, `motif`) every 2.5–5 seconds across the entire song.';
 
       final schema = {
         'type': 'object',
         'properties': {
+          'hasLyrics': {'type': 'boolean'},
+          'language': {'type': 'string'},
+          'musicalKey': {'type': 'string'},
+          'bpm': {'type': 'integer'},
           'lines': {
             'type': 'array',
             'items': {
@@ -423,10 +513,32 @@ class GeminiClient {
                 'midMs': {'type': 'integer'},
                 'endMs': {'type': 'integer'},
                 'text': {'type': 'string'},
+                'section': {'type': 'string'},
               },
               'required': ['startMs', 'endMs', 'text'],
             },
           },
+          if (includeNotes)
+            'notes': {
+              'type': 'array',
+              'items': {
+                'type': 'object',
+                'properties': {
+                  'startMs': {'type': 'integer'},
+                  'endMs': {'type': 'integer'},
+                  'notes': {
+                    'type': 'array',
+                    'items': {'type': 'string'},
+                  },
+                  'chord': {'type': 'string'},
+                  'instrument': {'type': 'string'},
+                  'section': {'type': 'string'},
+                  'intensity': {'type': 'string'},
+                  'motif': {'type': 'string'},
+                },
+                'required': ['startMs', 'endMs', 'notes', 'chord', 'instrument'],
+              },
+            },
         },
         'required': ['lines'],
       };
@@ -436,13 +548,13 @@ class GeminiClient {
         apiKey: cleanKey,
         endpoint: v1BetaInteractions,
         models: models,
-        timeout: const Duration(seconds: 120),
+        timeout: const Duration(seconds: 130),
         client: client,
         buildBody: (activeModel) {
           final body = <String, dynamic>{
             'model': activeModel,
             'system_instruction':
-                'You are a precision karaoke lyric aligner. Return exact vocal start/end timestamps in milliseconds and never invent lyrics that are not sung.',
+                'You are a precision AI karaoke lyricist and music transcriber. Listen directly to the audio, track exact sound timing in milliseconds, never invent lyrics that are not sung (return hasLyrics: false and lines: [] for instrumentals), and always extract accurate synced musical notes & chords.',
             'input': [
               {'type': 'text', 'text': prompt},
               audioInputPart,
@@ -456,7 +568,9 @@ class GeminiClient {
           };
           final tl = modelThinkingLevels[activeModel];
           if (tl != null) {
-            body['generation_config'] = {'thinking_level': tl};
+            body['generation_config'] = {'thinking_level': tl, 'max_output_tokens': 8192};
+          } else {
+            body['generation_config'] = {'max_output_tokens': 8192};
           }
           return body;
         },
@@ -464,13 +578,17 @@ class GeminiClient {
 
       final parsed = jsonDecode(extractJson(res.text)) as Map<String, dynamic>;
       final lines = (parsed['lines'] as List?) ?? const [];
+      final noiseRe = RegExp(
+        r'^[\s♪♫🎵🎶]*(\[[^\]]{1,30}\]|\([^)]*(?:music|instrumental|applause|silence|intro|outro)[^)]*\)|\.{2,}|♪+|♫+)[\s♪♫🎵🎶]*$',
+        caseSensitive: false,
+      );
       final rawEntries =
-          <({int startMs, int endMs, int? midMs, String text})>[];
+          <({int startMs, int endMs, int? midMs, String text, String section})>[];
       for (var i = 0; i < lines.length; i++) {
         final item = lines[i];
         if (item is! Map) continue;
         final t = (item['text'] ?? '').toString().trim();
-        if (t.isEmpty) continue;
+        if (t.isEmpty || noiseRe.hasMatch(t)) continue;
         final s = ((item['startMs'] as num?) ?? 0).round().clamp(0, 3600000);
         final eRaw = ((item['endMs'] as num?) ?? (s + 2800)).round();
         final e = eRaw > s + 300 ? eRaw : s + 2400;
@@ -478,7 +596,13 @@ class GeminiClient {
             item['midMs'] is num ? (item['midMs'] as num).round() : null;
         final m =
             (mRaw != null && mRaw > s + 120 && mRaw < e - 120) ? mRaw : null;
-        rawEntries.add((startMs: s, endMs: e, midMs: m, text: t));
+        rawEntries.add((
+          startMs: s,
+          endMs: e,
+          midMs: m,
+          text: t,
+          section: (item['section'] ?? '').toString().trim(),
+        ));
       }
       rawEntries.sort((a, b) => a.startMs.compareTo(b.startMs));
       final cues = <LyricCue>[];
@@ -504,18 +628,196 @@ class GeminiClient {
         cues.add(LyricCue(
           id: i,
           text: cur.text,
+          section: cur.section,
+          intensity:
+              RegExp(r'chorus', caseSensitive: false).hasMatch(cur.section)
+                  ? 'peak'
+                  : 'normal',
           startMs: cur.startMs,
           endMs: clampedEnd,
           beats: beats,
           beatsOrigin: beats != null ? 'syllable' : '',
         ));
       }
-      return cues;
+
+      final noteCues = includeNotes && parsed['notes'] is List
+          ? normalizeNoteCues(parsed['notes'] as List)
+          : const <NoteCue>[];
+      final isInstrumental =
+          cues.isEmpty && (parsed['hasLyrics'] == false || noteCues.isNotEmpty);
+      final rawBpm = parsed['bpm'] is num ? (parsed['bpm'] as num).round() : null;
+      final bpm = (rawBpm != null && rawBpm >= 40 && rawBpm <= 240) ? rawBpm : null;
+      final lang = (parsed['language'] ?? '').toString().trim();
+
+      return (
+        cues: cues,
+        noteCues: noteCues,
+        isInstrumental: isInstrumental,
+        language: isInstrumental
+            ? 'instrumental'
+            : (lang.isNotEmpty ? lang : 'auto'),
+        musicalKey: (parsed['musicalKey'] ?? '').toString().trim(),
+        bpm: bpm,
+        timingSource: isInstrumental
+            ? 'ai-instrumental'
+            : (cues.isNotEmpty ? 'ai-line' : 'none'),
+        modelUsed: res.modelUsed,
+      );
     } finally {
       if (uploadedName.isNotEmpty) {
         await _deleteUploadedFile(cleanKey, uploadedName, client: client);
       }
     }
+  }
+
+  /// Generates ONLY synced musical notes, chords, instruments & key directly from audio via Gemini AI.
+  static Future<({
+    List<NoteCue> noteCues,
+    String musicalKey,
+    int? bpm,
+    bool isInstrumental,
+    String modelUsed,
+  })> generateAudioNotes({
+    required String apiKey,
+    required String model,
+    required File audioFile,
+    required String mimeType,
+    required String title,
+    http.Client? client,
+  }) async {
+    final cleanKey = apiKey.trim();
+    final audioMime = normalizeAudioMime(audioFile.path, mimeType);
+    final size = await audioFile.length();
+
+    String uploadedName = '';
+    Map<String, dynamic> audioInputPart;
+    try {
+      final uploaded = await _uploadFile(
+        cleanKey,
+        audioFile,
+        audioMime,
+        client: client,
+      );
+      uploadedName = uploaded.name;
+      audioInputPart = {
+        'type': 'audio',
+        'uri': uploaded.uri,
+        'mime_type': uploaded.mimeType,
+      };
+    } catch (_) {
+      if (size > 16 * 1024 * 1024) {
+        throw Exception('Audio file exceeds 16 MB and Gemini upload failed.');
+      }
+      final b64 = base64Encode(await audioFile.readAsBytes());
+      audioInputPart = {
+        'type': 'audio',
+        'data': b64,
+        'mime_type': audioMime,
+      };
+    }
+
+    try {
+      final schema = {
+        'type': 'object',
+        'properties': {
+          'hasLyrics': {'type': 'boolean'},
+          'musicalKey': {'type': 'string'},
+          'bpm': {'type': 'integer'},
+          'notes': {
+            'type': 'array',
+            'items': {
+              'type': 'object',
+              'properties': {
+                'startMs': {'type': 'integer'},
+                'endMs': {'type': 'integer'},
+                'notes': {
+                  'type': 'array',
+                  'items': {'type': 'string'},
+                },
+                'chord': {'type': 'string'},
+                'instrument': {'type': 'string'},
+                'section': {'type': 'string'},
+                'intensity': {'type': 'string'},
+                'motif': {'type': 'string'},
+              },
+              'required': ['startMs', 'endMs', 'notes', 'chord', 'instrument'],
+            },
+          },
+        },
+        'required': ['notes'],
+      };
+      final models = getFallbackChain(model, multimodal: true);
+      final res = await _callInteractionWithFallback(
+        apiKey: cleanKey,
+        endpoint: v1BetaInteractions,
+        models: models,
+        timeout: const Duration(seconds: 120),
+        client: client,
+        buildBody: (activeModel) {
+          final body = <String, dynamic>{
+            'model': activeModel,
+            'system_instruction':
+                'You are a master musician and audio pitch transcriber. Listen carefully to the entire song from 0ms to the end and output continuous synced musical melody pitch notes (scientific notation like ["E4","G4","A4","B4"]), active chords, lead instruments, and sections every 2.5–5 seconds.',
+            'input': [
+              {
+                'type': 'text',
+                'text':
+                    'Song: "$title". Extract musicalKey, bpm, hasLyrics, and continuous synced musical notes across the entire track.',
+              },
+              audioInputPart,
+            ],
+            'response_format': {
+              'type': 'text',
+              'mime_type': 'application/json',
+              'schema': schema,
+            },
+            'store': false,
+          };
+          final tl = modelThinkingLevels[activeModel];
+          body['generation_config'] = {
+            if (tl != null) 'thinking_level': tl,
+            'max_output_tokens': 8192,
+          };
+          return body;
+        },
+      );
+
+      final parsed = jsonDecode(extractJson(res.text)) as Map<String, dynamic>;
+      final rawBpm = parsed['bpm'] is num ? (parsed['bpm'] as num).round() : null;
+      return (
+        noteCues: normalizeNoteCues((parsed['notes'] as List?) ?? const []),
+        musicalKey: (parsed['musicalKey'] ?? '').toString().trim(),
+        bpm: (rawBpm != null && rawBpm >= 40 && rawBpm <= 240) ? rawBpm : null,
+        isInstrumental: parsed['hasLyrics'] == false,
+        modelUsed: res.modelUsed,
+      );
+    } finally {
+      if (uploadedName.isNotEmpty) {
+        await _deleteUploadedFile(cleanKey, uploadedName, client: client);
+      }
+    }
+  }
+
+  static Future<List<LyricCue>> syncAudioLyrics({
+    required String apiKey,
+    required String model,
+    required File audioFile,
+    required String mimeType,
+    required String title,
+    String rawLyrics = '',
+    http.Client? client,
+  }) async {
+    final res = await analyzeAudioWithAi(
+      apiKey: apiKey,
+      model: model,
+      audioFile: audioFile,
+      mimeType: mimeType,
+      title: title,
+      rawLyrics: rawLyrics,
+      includeNotes: false,
+      client: client,
+    );
+    return res.cues;
   }
 
   static Future<Map<String, String>> transformTrack({

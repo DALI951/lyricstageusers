@@ -119,20 +119,218 @@ export async function extractAudioVocalEnvelope(audioPath) {
 }
 
 /**
- * Refines cue timing with real-audio vocal cadence `beats` (only on cues lacking verified
- * per-word timestamps, unless `overwriteExistingBeats: true`). Also clamps overlapping cues!
+ * Estimates a uniform global timing offset (in ms) between `cues` and the real audio vocal envelope.
+ * Useful when studio-timed database LRC (LRCLIB / NetEase) is paired with a YouTube music video
+ * that has a longer/shorter intro or slight trim offset!
+ *
+ * Positive `offsetMs` means the audio vocals happen LATER than the cue timestamps (cues must shift forward +offsetMs).
+ * Negative `offsetMs` means the audio vocals happen EARLIER than the cue timestamps (cues must shift earlier -|offsetMs|).
  */
-export async function refineCuesWithAudioCadence(cues, audioPath, { overwriteExistingBeats = false } = {}) {
-  if (!Array.isArray(cues) || cues.length === 0) return { cues, refinedCount: 0 };
-  const env = await extractAudioVocalEnvelope(audioPath);
-  if (!env) return { cues, refinedCount: 0 };
+export function estimateGlobalVocalOffsetMs(
+  cues,
+  env,
+  { maxShiftMs = 4500, stepMs = 40, minCues = 6 } = {}
+) {
+  const zero = { offsetMs: 0, confidence: 0, peakRatio: 0, applied: false };
+  if (!Array.isArray(cues) || !env?.vocal || env.nFrames < 100) return zero;
+
+  const hopMs = env.hopMs || HOP_MS;
+  const realCues = cues
+    .filter((c) => {
+      if (!c || !Number.isFinite(Number(c.startMs))) return false;
+      const t = String(c.text || '').trim();
+      return Boolean(t && !NON_VOCAL_RE.test(t) && /[\p{L}\p{N}]/u.test(t));
+    })
+    .map((c) => ({
+      startMs: Math.max(0, Math.round(Number(c.startMs))),
+      endMs: Math.max(Math.round(Number(c.startMs)) + 300, Math.round(Number(c.endMs) || Number(c.startMs) + 2200)),
+    }))
+    .sort((a, b) => a.startMs - b.startMs);
+
+  if (realCues.length < minCues) return zero;
+
+  // Build smoothed vocal presence + onset rise signal over the whole song
+  const n = env.nFrames;
+  const vSmooth = new Float32Array(n);
+  const half = 4; // 180ms smoothing
+  for (let i = 0; i < n; i++) {
+    let s = 0;
+    let c = 0;
+    for (let d = -half; d <= half; d++) {
+      const k = i + d;
+      if (k >= 0 && k < n) {
+        s += env.vocal[k];
+        c++;
+      }
+    }
+    vSmooth[i] = s / (c || 1);
+  }
+  const vRange = Math.max(1e-4, (env.globalP85 || 0.05) - (env.globalP15 || 0));
+  const vNorm = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    vNorm[i] = Math.max(0, Math.min(1.5, (vSmooth[i] - env.globalP15) / vRange));
+  }
+
+  // Mark cues that begin after a noticeable pause (strongest onset anchors!)
+  const anchors = realCues.map((c, idx) => {
+    const prevEnd = idx > 0 ? realCues[idx - 1].endMs : 0;
+    const gapBefore = c.startMs - prevEnd;
+    return {
+      startMs: c.startMs,
+      midMs: Math.round(c.startMs + Math.min(1800, (c.endMs - c.startMs) * 0.45)),
+      weight: idx === 0 || gapBefore >= 700 ? 1.85 : 1.0,
+      hasPauseBefore: idx === 0 || gapBefore >= 500,
+    };
+  });
+
+  const scoreShift = (shiftMs) => {
+    let total = 0;
+    let totalW = 0;
+    for (const a of anchors) {
+      const sMs = a.startMs + shiftMs;
+      const mMs = a.midMs + shiftMs;
+      const fStart = Math.round(sMs / hopMs);
+      const fMid = Math.round(mMs / hopMs);
+      if (fStart < 6 || fMid >= n - 6) continue;
+      // Right at vocal entry: vocal rises from before (fStart - 5) to after (fStart + 5)
+      const before = vNorm[fStart - 5];
+      const atStart = vNorm[fStart + 2];
+      const inside = vNorm[fMid];
+      const rise = Math.max(-0.4, atStart - before);
+      const lineScore = a.hasPauseBefore
+        ? rise * 1.35 + inside * 0.65 - before * 0.45
+        : rise * 0.75 + inside * 0.85;
+      total += lineScore * a.weight;
+      totalW += a.weight;
+    }
+    return totalW > 0 ? total / totalW : -999;
+  };
+
+  const scores = [];
+  let bestShift = 0;
+  let bestScore = -Infinity;
+  const zeroScore = scoreShift(0);
+
+  for (let sh = -maxShiftMs; sh <= maxShiftMs; sh += stepMs) {
+    const sc = scoreShift(sh);
+    if (sc > -900) {
+      scores.push(sc);
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestShift = sh;
+      }
+    }
+  }
+
+  // Fine 20ms refinement around the best coarse shift
+  const fineStart = Math.max(-maxShiftMs, bestShift - stepMs);
+  const fineEnd = Math.min(maxShiftMs, bestShift + stepMs);
+  for (let sh = fineStart; sh <= fineEnd; sh += 20) {
+    const sc = scoreShift(sh);
+    if (sc > bestScore) {
+      bestScore = sc;
+      bestShift = sh;
+    }
+  }
+
+  if (scores.length < 10) return zero;
+  scores.sort((a, b) => a - b);
+  const median = scores[Math.floor(scores.length * 0.5)];
+  const p80 = scores[Math.floor(scores.length * 0.8)];
+  const spread = Math.max(0.015, p80 - median);
+  const peakRatio = (bestScore - median) / spread;
+  const gainOverZero = bestScore - zeroScore;
+  const confidence = Number(Math.max(0, Math.min(1, peakRatio / 3.2)).toFixed(3));
+
+  const applied =
+    Math.abs(bestShift) >= 140 &&
+    peakRatio >= 1.35 &&
+    gainOverZero >= Math.max(0.04, spread * 0.45);
+
+  return {
+    offsetMs: applied ? Math.round(bestShift) : 0,
+    rawOffsetMs: Math.round(bestShift),
+    confidence,
+    peakRatio: Number(peakRatio.toFixed(2)),
+    applied,
+  };
+}
+
+/**
+ * Uniformly shifts all cue timestamps, vocal bounds, per-word timestamps, and beat curves by `offsetMs`.
+ */
+export function applyGlobalOffsetToCues(cues, offsetMs, maxAudioMs = 0) {
+  const delta = Math.round(Number(offsetMs) || 0);
+  if (!Array.isArray(cues) || cues.length === 0 || delta === 0) return cues;
+  const clamp = (ms) => {
+    const v = Math.max(0, Math.round(ms));
+    return maxAudioMs > 0 ? Math.min(maxAudioMs, v) : v;
+  };
+  return cues.map((c) => {
+    const startMs = clamp((Number(c.startMs) || 0) + delta);
+    const endMs = Math.max(startMs + 220, clamp((Number(c.endMs) || startMs + 2000) + delta));
+    const vocalStartMs =
+      typeof c.vocalStartMs === 'number'
+        ? Math.max(startMs, Math.min(endMs - 100, clamp(c.vocalStartMs + delta)))
+        : startMs;
+    const vocalEndMs =
+      typeof c.vocalEndMs === 'number'
+        ? Math.max(vocalStartMs + 120, Math.min(endMs, clamp(c.vocalEndMs + delta)))
+        : endMs;
+    const words = Array.isArray(c.words)
+      ? c.words.map((w) => {
+          const ws = clamp((Number(w.startMs) || 0) + delta);
+          const we = Math.max(ws + 40, clamp((Number(w.endMs) || ws + 120) + delta));
+          return { ...w, startMs: ws, endMs: we };
+        })
+      : c.words;
+    const beats = Array.isArray(c.beats)
+      ? c.beats.map((b) => ({ ...b, timeMs: clamp((Number(b.timeMs) || 0) + delta) }))
+      : c.beats;
+    return { ...c, startMs, endMs, vocalStartMs, vocalEndMs, words, beats };
+  });
+}
+
+/**
+ * Refines cue timing with real-audio vocal cadence `beats` (only on cues lacking verified
+ * per-word timestamps, unless `overwriteExistingBeats: true`).
+ * Optionally runs global vocal-onset offset calibration (`autoCalibrateOffset: true`) so studio LRC
+ * lyrics line up cleanly with YouTube music video intros/trims!
+ */
+export async function refineCuesWithAudioCadence(
+  cues,
+  audioPath,
+  {
+    overwriteExistingBeats = false,
+    autoCalibrateOffset = false,
+    maxOffsetShiftMs = 4500,
+    env: precomputedEnv = null,
+  } = {}
+) {
+  if (!Array.isArray(cues) || cues.length === 0) {
+    return { cues, refinedCount: 0, offsetAppliedMs: 0, offsetConfidence: 0 };
+  }
+  const env = precomputedEnv || (await extractAudioVocalEnvelope(audioPath));
+  if (!env) return { cues, refinedCount: 0, offsetAppliedMs: 0, offsetConfidence: 0 };
+
+  let workingCues = cues;
+  let offsetAppliedMs = 0;
+  let offsetConfidence = 0;
+  if (autoCalibrateOffset) {
+    const cal = estimateGlobalVocalOffsetMs(workingCues, env, { maxShiftMs: maxOffsetShiftMs });
+    offsetConfidence = cal.confidence;
+    if (cal.applied && cal.offsetMs !== 0) {
+      workingCues = applyGlobalOffsetToCues(workingCues, cal.offsetMs, env.durationMs);
+      offsetAppliedMs = cal.offsetMs;
+    }
+  }
 
   // Estimate song median ms/syllable
   const paceSamples = [];
-  for (let i = 0; i < cues.length; i++) {
-    const c = cues[i];
+  for (let i = 0; i < workingCues.length; i++) {
+    const c = workingCues[i];
     if (!c || NON_VOCAL_RE.test(String(c.text || '').trim())) continue;
-    const nextStart = i + 1 < cues.length ? cues[i + 1]?.startMs : null;
+    const nextStart = i + 1 < workingCues.length ? workingCues[i + 1]?.startMs : null;
     const effEnd =
       typeof nextStart === 'number' && nextStart > c.startMs + 160
         ? Math.min(c.endMs, nextStart)
@@ -152,10 +350,10 @@ export async function refineCuesWithAudioCadence(cues, audioPath, { overwriteExi
       : 215;
 
   let refinedCount = 0;
-  const out = cues.map((cue, i) => {
+  const out = workingCues.map((cue, i) => {
     const startMs = Math.max(0, Math.round(Number(cue.startMs) || 0));
     const rawEndMs = Math.max(startMs + 250, Math.round(Number(cue.endMs) || startMs + 2000));
-    const nextStart = i + 1 < cues.length ? cues[i + 1]?.startMs : null;
+    const nextStart = i + 1 < workingCues.length ? workingCues[i + 1]?.startMs : null;
     const effEndMs =
       typeof nextStart === 'number' && nextStart > startMs + 160
         ? Math.min(rawEndMs, Math.round(nextStart))
@@ -177,9 +375,10 @@ export async function refineCuesWithAudioCadence(cues, audioPath, { overwriteExi
     const len = f1 - f0 + 1;
     if (len < 10) return cue;
 
+    // 220ms triangular moving average smooths percussion transients while preserving vocal phrases
     const vSmooth = new Float32Array(len);
     const flSmooth = new Float32Array(len);
-    const halfWin = 3;
+    const halfWin = 5;
     for (let j = 0; j < len; j++) {
       let sv = 0;
       let sfl = 0;
@@ -217,27 +416,37 @@ export async function refineCuesWithAudioCadence(cues, audioPath, { overwriteExi
       const tailThresh = vLo + 0.24 * (vHi - vLo);
       let endIdx = len - 1;
       while (endIdx > minVocalFrames && vSmooth[endIdx] < tailThresh) endIdx--;
-      if (len - 1 - endIdx >= 12) activeEnd = Math.min(len - 1, endIdx + 6);
+      if (len - 1 - endIdx >= 10) activeEnd = Math.min(len - 1, endIdx + 6);
     }
-    if (contrast >= 0.28) {
+    if (contrast >= 0.24) {
       const headThresh = vLo + 0.19 * (vHi - vLo);
-      const maxHeadSkip = Math.min(Math.floor(len * 0.28), Math.max(0, activeEnd - minVocalFrames));
+      const maxHeadSkip = Math.min(Math.floor(len * 0.34), Math.max(0, activeEnd - minVocalFrames));
       let startIdx = 0;
       while (startIdx < maxHeadSkip && vSmooth[startIdx] < headThresh) startIdx++;
-      if (startIdx >= 10) activeStart = Math.max(0, startIdx - 3);
+      if (startIdx >= 8) activeStart = Math.max(0, startIdx - 3);
+    }
+
+    // Soft syllable-rate ceiling: pull tail in if line window stretches way past singing pace
+    const maxNaturalFrames = Math.round((sylls * msPerSyll * 1.55 + 450) / env.hopMs);
+    if (activeEnd - activeStart > maxNaturalFrames && contrast >= 0.18) {
+      const softTailThresh = vLo + 0.34 * (vHi - vLo);
+      let endIdx = activeEnd;
+      const minCap = Math.min(activeEnd, activeStart + maxNaturalFrames);
+      while (endIdx > minCap && vSmooth[endIdx] < softTailThresh) endIdx--;
+      if (activeEnd - endIdx >= 10) activeEnd = Math.min(activeEnd, endIdx + 5);
     }
 
     const activeLen = Math.max(4, activeEnd - activeStart + 1);
-    const warpStrength = Math.max(0.22, Math.min(1.0, (contrast - 0.12) / 0.42));
+    const warpStrength = Math.max(0.18, Math.min(0.92, (contrast - 0.12) / 0.45));
     const cum = new Float32Array(activeLen);
     let acc = 0;
     for (let j = 0; j < activeLen; j++) {
       const fi = activeStart + j;
       const nv = Math.max(0, Math.min(1, (vSmooth[fi] - vLo) / (vHi - vLo)));
       const nf = Math.max(0, Math.min(1, flSmooth[fi] / flHi));
-      const activity = 0.42 * nv + 0.58 * nf;
-      const centered = (activity - 0.38) * 1.55;
-      const rate = Math.max(0.35, Math.min(2.05, 1 + centered * warpStrength));
+      const activity = 0.72 * nv + 0.28 * nf;
+      const centered = (activity - 0.42) * 1.45;
+      const rate = Math.max(0.36, Math.min(1.60, 1 + centered * warpStrength));
       acc += rate;
       cum[j] = acc;
     }
@@ -274,29 +483,92 @@ export async function refineCuesWithAudioCadence(cues, audioPath, { overwriteExi
     };
   });
 
-  return { cues: out, refinedCount };
+  return { cues: out, refinedCount, offsetAppliedMs, offsetConfidence };
+}
+
+/**
+ * Evaluates YouTube/caption quality against both text structure and optional audio vocal envelope.
+ * Classifies captions as `'good'`, `'partial'` (some verses skipped -> fill missed vocal gaps!),
+ * or `'poor'` (mostly `[Music]`, severely sparse, hallucinated loop, or <40% vocal coverage -> reject!).
+ */
+export function evaluateCaptionQuality(cues, env = null, durationSec = 0) {
+  if (!Array.isArray(cues) || cues.length === 0) {
+    return { quality: 'poor', reason: 'empty', realCount: 0, vocalCoverage: 0, missedGaps: [] };
+  }
+  const real = cues.filter((c) => {
+    const t = String(c?.text || '').trim();
+    if (!t || NON_VOCAL_RE.test(t)) return false;
+    return /[\p{L}\p{N}]/u.test(t);
+  });
+  if (real.length === 0) {
+    return { quality: 'poor', reason: 'non-vocal-only', realCount: 0, vocalCoverage: 0, missedGaps: [] };
+  }
+  // Reject captions where more than half of lines are [Music] / [Applause] tags
+  if (cues.length >= 4 && real.length / cues.length < 0.45) {
+    return { quality: 'poor', reason: 'mostly-music-tags', realCount: real.length, vocalCoverage: 0, missedGaps: [] };
+  }
+  if (durationSec >= 55 && real.length < 4) {
+    return { quality: 'poor', reason: 'too-few-lines', realCount: real.length, vocalCoverage: 0, missedGaps: [] };
+  }
+
+  // Detect broken ASR phrase-loop hallucinations (same exact phrase repeated >65% of cues when >=8 lines)
+  if (real.length >= 8) {
+    const freq = new Map();
+    let maxFreq = 0;
+    for (const c of real) {
+      const k = String(c.text || '').toLowerCase().replace(/\s+/g, ' ').trim();
+      const cnt = (freq.get(k) || 0) + 1;
+      freq.set(k, cnt);
+      if (cnt > maxFreq) maxFreq = cnt;
+    }
+    if (maxFreq / real.length > 0.65) {
+      return { quality: 'poor', reason: 'hallucinated-loop', realCount: real.length, vocalCoverage: 0, missedGaps: [] };
+    }
+  }
+
+  const effDurSec = Math.max(durationSec || 0, env?.durationMs ? env.durationMs / 1000 : 0);
+  if (effDurSec >= 90) {
+    const firstStart = Number(real[0].startMs) || 0;
+    const lastEnd = Number(real[real.length - 1].endMs) || firstStart;
+    const coveredSpanSec = Math.max(0, (lastEnd - firstStart) / 1000);
+    if (coveredSpanSec < effDurSec * 0.28 && real.length < 12) {
+      return { quality: 'poor', reason: 'sparse-span', realCount: real.length, vocalCoverage: 0.2, missedGaps: [] };
+    }
+  }
+
+  // When audio vocal envelope is available, measure true vocal coverage & find skipped verses!
+  if (env && env.vocal && env.nFrames >= 50) {
+    const missedGaps = detectMissedVocalGaps(real, env, effDurSec, {
+      minGapMs: 7500,
+      minVocalSec: 1.8,
+      maxGaps: 6,
+    });
+    const missedVocalSec = missedGaps.reduce((s, g) => s + (g.vocalSec || 0), 0);
+    const coveredSec = real.reduce(
+      (s, c) => s + Math.max(0.3, ((Number(c.endMs) || Number(c.startMs) + 2000) - Number(c.startMs)) / 1000),
+      0
+    );
+    const totalEstVocalSec = Math.max(1, coveredSec + missedVocalSec);
+    const vocalCoverage = Number((coveredSec / totalEstVocalSec).toFixed(3));
+    if (vocalCoverage < 0.42 || (missedGaps.length >= 3 && vocalCoverage < 0.55)) {
+      return { quality: 'poor', reason: 'low-vocal-coverage', realCount: real.length, vocalCoverage, missedGaps };
+    }
+    if (missedGaps.length > 0 && (vocalCoverage < 0.80 || missedVocalSec >= 6)) {
+      return { quality: 'partial', reason: 'missed-vocal-gaps', realCount: real.length, vocalCoverage, missedGaps };
+    }
+    return { quality: 'good', reason: 'verified-audio-coverage', realCount: real.length, vocalCoverage, missedGaps: [] };
+  }
+
+  return { quality: 'good', reason: 'structure-ok', realCount: real.length, vocalCoverage: 1, missedGaps: [] };
 }
 
 /**
  * Checks whether a caption/lyric cue list is empty, pure `[Music]`/`[Applause]` noise,
  * or severely sparse relative to the song's duration (common with YouTube auto-ASR on music).
  */
-export function isSparseOrNonVocalCaptions(cues, durationSec = 0) {
-  if (!Array.isArray(cues) || cues.length === 0) return true;
-  const real = cues.filter((c) => {
-    const t = String(c?.text || '').trim();
-    if (!t || NON_VOCAL_RE.test(t)) return false;
-    return /[\p{L}\p{N}]/u.test(t);
-  });
-  if (real.length === 0) return true;
-  if (durationSec >= 55 && real.length < 4) return true;
-  if (durationSec >= 90) {
-    const firstStart = Number(real[0].startMs) || 0;
-    const lastEnd = Number(real[real.length - 1].endMs) || firstStart;
-    const coveredSec = Math.max(0, (lastEnd - firstStart) / 1000);
-    if (coveredSec < durationSec * 0.25 && real.length < 10) return true;
-  }
-  return false;
+export function isSparseOrNonVocalCaptions(cues, durationSec = 0, env = null) {
+  const report = evaluateCaptionQuality(cues, env, durationSec);
+  return report.quality === 'poor';
 }
 
 /**
@@ -312,11 +584,11 @@ export function detectMissedVocalGaps(
   env,
   durationSec = 0,
   {
-    minGapMs = 10000,
-    minVocalSec = 2.2,
+    minGapMs = 7500,
+    minVocalSec = 1.8,
     padMs = 1500,
-    maxWindowMs = 65000,
-    maxGaps = 5,
+    maxWindowMs = 60000,
+    maxGaps = 6,
   } = {}
 ) {
   if (!env || !env.vocal || env.nFrames < 50) return [];
